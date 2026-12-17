@@ -1,0 +1,160 @@
+use super::{Curve, Param, Point};
+use crate::model::Layer;
+
+const WINDOW: usize = 192; // causal 4 ms boxcar at 48 kHz
+
+/// Construct once per validated layer. Advance immediately before each frame,
+/// starting with frame zero; no allocations during playback.
+pub struct Cursor {
+    frame: usize,
+    values: [Option<f32>; Param::ALL.len()],
+    tracks: Vec<Track>,
+}
+
+struct Track {
+    param: Param,
+    points: Vec<Point>,
+    next: usize,
+    logarithmic: bool,
+    smooth: Option<Window>,
+}
+
+struct Window {
+    samples: [f64; WINDOW],
+    sum: f64,
+    last: f64,
+    equal: usize,
+}
+
+impl Window {
+    fn push(&mut self, frame: usize, value: f64) -> f64 {
+        if value == self.last {
+            if self.equal == WINDOW {
+                return value;
+            }
+            self.equal += 1;
+        } else {
+            self.last = value;
+            self.equal = 1;
+        }
+        let slot = &mut self.samples[frame % WINDOW];
+        self.sum += value - *slot;
+        *slot = value;
+        if self.equal == WINDOW {
+            // Exact returns (including mute and bypass), without rounding residue.
+            self.sum = value * WINDOW as f64;
+            value
+        } else {
+            self.sum / WINDOW as f64
+        }
+    }
+}
+
+fn interpolate(a: f64, b: f64, u: f64, log: bool) -> f64 {
+    if u <= 0. || a == b {
+        a
+    } else if u >= 1. {
+        b
+    } else if log {
+        a * (b / a).powf(u)
+    } else {
+        a + (b - a) * u
+    }
+}
+
+impl Track {
+    fn sample(&mut self, frame: usize) -> f64 {
+        let time = frame as f64;
+        while self.next < self.points.len() && self.points[self.next].beat <= time {
+            self.next += 1;
+        }
+        if self.next == 0 {
+            return self.points[0].value;
+        }
+        let a = self.points[self.next - 1];
+        let Some(b) = self.points.get(self.next) else {
+            return a.value;
+        };
+        let t = (time - a.beat) / (b.beat - a.beat);
+        let u = match a.curve {
+            Curve::Hold => 0.,
+            Curve::Linear => t,
+            Curve::Smooth => t * t * (3. - 2. * t),
+            Curve::Exponential => ((4. * t).exp2() - 1.) / 15.,
+            Curve::Log => (1. + 15. * t).log2() / 4.,
+            Curve::Bezier => {
+                let s = 1. - t;
+                3. * s * t * (s * a.c1.unwrap() + t * a.c2.unwrap()) + t * t * t
+            }
+        };
+        interpolate(a.value, b.value, u, self.logarithmic)
+    }
+}
+
+impl Cursor {
+    pub fn new(layer: &Layer, beat: f64) -> Self {
+        let mut result = Self {
+            frame: 0,
+            values: [None; Param::ALL.len()],
+            tracks: vec![],
+        };
+        let mut add = |param: Param, points: &[Point], link: Option<(f64, f64)>| {
+            let spec = param.spec();
+            let logarithmic = spec.scale == "log";
+            let mut points = points.to_vec();
+            for p in &mut points {
+                // Once converted, the track clock uses integer frame positions.
+                p.beat = (p.beat * beat).round();
+                if let Some((a, b)) = link {
+                    p.value = interpolate(a, b, p.value, logarithmic);
+                }
+            }
+            let first = points[0].value;
+            result.values[param as usize] = Some(first as f32);
+            if points.len() > 1 {
+                result.tracks.push(Track {
+                    param,
+                    points,
+                    next: 0,
+                    logarithmic,
+                    smooth: (spec.scope != "onset").then_some(Window {
+                        samples: [first; WINDOW],
+                        sum: first * WINDOW as f64,
+                        last: first,
+                        equal: WINDOW,
+                    }),
+                });
+            }
+        };
+        for lane in &layer.lanes {
+            add(lane.param, &lane.points, None);
+        }
+        for g in &layer.gestures {
+            for link in &g.links {
+                add(link.param, &g.points, Some((link.from, link.to)));
+            }
+        }
+        result
+    }
+
+    #[inline]
+    pub fn active(&self, param: Param) -> bool {
+        self.values[param as usize].is_some()
+    }
+
+    #[inline]
+    pub fn get(&self, param: Param) -> Option<f32> {
+        self.values[param as usize]
+    }
+
+    pub fn advance(&mut self) {
+        for track in &mut self.tracks {
+            let mut value = track.sample(self.frame);
+            if let Some(window) = &mut track.smooth {
+                value = window.push(self.frame, value);
+            }
+            self.values[track.param as usize] = Some(value as f32);
+        }
+        self.frame += 1;
+    }
+}

@@ -1,0 +1,803 @@
+{
+  "version": 1,
+  "title": "Test analog and kit voices",
+  "bpm": 96.0,
+  "beats": 16.0,
+  "seed": 23,
+  "layers": [
+    {
+      "id": "poly",
+      "voice": "poly",
+      "gain": 0.5,
+      "pan": -0.2,
+      "tone": 0.39,
+      "space": 0.15,
+      "mute": false,
+      "synth": {
+        "lfo_hz": 0.12,
+        "lfo_depth": 0.28,
+        "lfo_target": "filter",
+        "lfo_wave": "sine",
+        "detune_cents": 9.0,
+        "drive": 0.5,
+        "attack_ms": 36.0,
+        "release_ms": 420.0
+      },
+      "notes": [
+        {
+          "beat": 0.0,
+          "len": 1.75,
+          "key": 50,
+          "vel": 72
+        },
+        {
+          "beat": 0.0,
+          "len": 1.75,
+          "key": 57,
+          "vel": 69
+        },
+        {
+          "beat": 0.0,
+          "len": 1.75,
+          "key": 62,
+          "vel": 66
+        },
+        {
+          "beat": 0.0,
+          "len": 1.75,
+          "key": 65,
+          "vel": 63
+        },
+        {
+          "beat": 2.0,
+          "len": 1.75,
+          "key": 57,
+          "vel": 64
+        },
+        {
+          "beat": 2.0,
+          "len": 1.75,
+          "key": 62,
+          "vel": 61
+        },
+        {
+          "beat": 2.0,
+          "len": 1.75,
+          "key": 65,
+          "vel": 58
+        },
+        {
+          "beat": 4.0,
+          "len": 1.75,
+          "key": 48,
+          "vel": 72
+        },
+        {
+          "beat": 4.0,
+          "len": 1.75,
+          "key": 55,
+          "vel": 69
+        },
+        {
+          "beat": 4.0,
+          "len": 1.75,
+          "key": 60,
+          "vel": 66
+        },
+        {
+          "beat": 4.0,
+          "len": 1.75,
+          "key": 64,
+          "vel": 63
+        },
+        {
+          "beat": 6.0,
+          "len": 1.75,
+          "key": 55,
+          "vel": 64
+        },
+        {
+          "beat": 6.0,
+          "len": 1.75,
+          "key": 60,
+          "vel": 61
+        },
+        {
+          "beat": 6.0,
+          "len": 1.75,
+          "key": 64,
+          "vel": 58
+        },
+        {
+          "beat": 8.0,
+          "len": 1.75,
+          "key": 46,
+          "vel": 72
+        },
+        {
+          "beat": 8.0,
+          "len": 1.75,
+          "key": 53,
+          "vel": 69
+        },
+        {
+          "beat": 8.0,
+          "len": 1.75,
+          "key": 58,
+          "vel": 66
+        },
+        {
+          "beat": 8.0,
+          "len": 1.75,
+          "key": 62,
+          "vel": 63
+        },
+        {
+          "beat": 10.0,
+          "len": 1.75,
+          "key": 53,
+          "vel": 64
+        },
+        {
+          "beat": 10.0,
+          "len": 1.75,
+          "key": 58,
+          "vel": 61
+        },
+        {
+          "beat": 10.0,
+          "len": 1.75,
+          "key": 62,
+          "vel": 58
+        },
+        {
+          "beat": 12.0,
+          "len": 1.75,
+          "key": 45,
+          "vel": 72
+        },
+        {
+          "beat": 12.0,
+          "len": 1.75,
+          "key": 52,
+          "vel": 69
+        },
+        {
+          "beat": 12.0,
+          "len": 1.75,
+          "key": 57,
+          "vel": 66
+        },
+        {
+          "beat": 12.0,
+          "len": 1.75,
+          "key": 61,
+          "vel": 63
+        },
+        {
+          "beat": 14.0,
+          "len": 1.75,
+          "key": 52,
+          "vel": 64
+        },
+        {
+          "beat": 14.0,
+          "len": 1.75,
+          "key": 57,
+          "vel": 61
+        },
+        {
+          "beat": 14.0,
+          "len": 1.75,
+          "key": 61,
+          "vel": 58
+        }
+      ],
+      "automation": [
+        {
+          "beat": 0.0,
+          "value": 0.31496062992125984
+        },
+        {
+          "beat": 8.0,
+          "value": 0.7874015748031497
+        },
+        {
+          "beat": 16.0,
+          "value": 0.47244094488188976
+        }
+      ]
+    },
+    {
+      "id": "round",
+      "voice": "round",
+      "gain": 0.37,
+      "pan": 0.0,
+      "width": 0.0,
+      "tone": 0.38,
+      "space": 0.0,
+      "mute": false,
+      "synth": {
+        "lfo_hz": 0.22,
+        "lfo_depth": 0.12,
+        "lfo_target": "filter",
+        "lfo_wave": "sine",
+        "detune_cents": 3.0,
+        "drive": 0.35,
+        "attack_ms": 19.0,
+        "release_ms": 80.0
+      },
+      "notes": [
+        {
+          "beat": 0.0,
+          "len": 1.0,
+          "key": 38,
+          "vel": 100
+        },
+        {
+          "beat": 1.5,
+          "len": 0.5,
+          "key": 38,
+          "vel": 84
+        },
+        {
+          "beat": 2.5,
+          "len": 1.0,
+          "key": 45,
+          "vel": 92
+        },
+        {
+          "beat": 4.0,
+          "len": 1.0,
+          "key": 36,
+          "vel": 100
+        },
+        {
+          "beat": 5.5,
+          "len": 0.5,
+          "key": 36,
+          "vel": 84
+        },
+        {
+          "beat": 6.5,
+          "len": 1.0,
+          "key": 43,
+          "vel": 92
+        },
+        {
+          "beat": 8.0,
+          "len": 1.0,
+          "key": 34,
+          "vel": 100
+        },
+        {
+          "beat": 9.5,
+          "len": 0.5,
+          "key": 34,
+          "vel": 84
+        },
+        {
+          "beat": 10.5,
+          "len": 1.0,
+          "key": 41,
+          "vel": 92
+        },
+        {
+          "beat": 12.0,
+          "len": 1.0,
+          "key": 33,
+          "vel": 100
+        },
+        {
+          "beat": 13.5,
+          "len": 0.5,
+          "key": 33,
+          "vel": 84
+        },
+        {
+          "beat": 14.5,
+          "len": 1.0,
+          "key": 40,
+          "vel": 92
+        }
+      ],
+      "automation": [
+        {
+          "beat": 0.0,
+          "value": 0.5039370078740157
+        },
+        {
+          "beat": 16.0,
+          "value": 0.5039370078740157
+        }
+      ]
+    },
+    {
+      "id": "velvet",
+      "voice": "velvet",
+      "gain": 0.35,
+      "pan": 0.0,
+      "width": 1.25,
+      "bass_mono_hz": 170.0,
+      "tone": 0.37,
+      "space": 0.21,
+      "mute": false,
+      "synth": {
+        "lfo_hz": 0.12,
+        "lfo_depth": 0.34,
+        "lfo_target": "filter",
+        "lfo_wave": "sine",
+        "detune_cents": 8.0,
+        "drive": 0.55,
+        "attack_ms": 115.0,
+        "release_ms": 650.0,
+        "thickness": 0.6,
+        "pwm": 0.4
+      },
+      "notes": [
+        {
+          "beat": 0.5,
+          "len": 0.75,
+          "key": 77,
+          "vel": 80
+        },
+        {
+          "beat": 2.5,
+          "len": 1.25,
+          "key": 74,
+          "vel": 76
+        },
+        {
+          "beat": 4.5,
+          "len": 0.75,
+          "key": 76,
+          "vel": 80
+        },
+        {
+          "beat": 6.5,
+          "len": 1.25,
+          "key": 72,
+          "vel": 76
+        },
+        {
+          "beat": 8.5,
+          "len": 0.75,
+          "key": 74,
+          "vel": 80
+        },
+        {
+          "beat": 10.5,
+          "len": 1.25,
+          "key": 70,
+          "vel": 76
+        },
+        {
+          "beat": 12.5,
+          "len": 0.75,
+          "key": 73,
+          "vel": 80
+        },
+        {
+          "beat": 14.5,
+          "len": 1.25,
+          "key": 69,
+          "vel": 76
+        }
+      ],
+      "automation": [
+        {
+          "beat": 0.0,
+          "value": 0.23622047244094488
+        },
+        {
+          "beat": 12.0,
+          "value": 0.8661417322834646
+        }
+      ]
+    },
+    {
+      "id": "thump",
+      "voice": "thump",
+      "gain": 0.79,
+      "pan": 0.0,
+      "tone": 0.39,
+      "space": 0.0,
+      "mute": false,
+      "drum": {
+        "noise": 0.025,
+        "strike": 0.6,
+        "damping": 0.54,
+        "decay_ms": 320.0,
+        "tune_semitones": -2.0,
+        "body": 0.9
+      },
+      "notes": [
+        {
+          "beat": 0.0,
+          "len": 0.25,
+          "key": 36,
+          "vel": 116
+        },
+        {
+          "beat": 2.5,
+          "len": 0.25,
+          "key": 36,
+          "vel": 96
+        },
+        {
+          "beat": 4.0,
+          "len": 0.25,
+          "key": 36,
+          "vel": 116
+        },
+        {
+          "beat": 6.5,
+          "len": 0.25,
+          "key": 36,
+          "vel": 96
+        },
+        {
+          "beat": 8.0,
+          "len": 0.25,
+          "key": 36,
+          "vel": 116
+        },
+        {
+          "beat": 10.5,
+          "len": 0.25,
+          "key": 36,
+          "vel": 96
+        },
+        {
+          "beat": 12.0,
+          "len": 0.25,
+          "key": 36,
+          "vel": 116
+        },
+        {
+          "beat": 14.5,
+          "len": 0.25,
+          "key": 36,
+          "vel": 96
+        }
+      ],
+      "automation": [
+        {
+          "beat": 0.0,
+          "value": 0.5039370078740157
+        },
+        {
+          "beat": 16.0,
+          "value": 0.5039370078740157
+        }
+      ]
+    },
+    {
+      "id": "rim",
+      "voice": "rim",
+      "gain": 0.84,
+      "pan": 0.0,
+      "bass_mono_hz": 150.0,
+      "tone": 0.41,
+      "space": 0.0,
+      "mute": false,
+      "drum": {
+        "noise": 0.12,
+        "strike": 0.58,
+        "damping": 0.59,
+        "decay_ms": 175.0,
+        "tune_semitones": 0.0,
+        "body": 0.74
+      },
+      "notes": [
+        {
+          "beat": 1.0,
+          "len": 0.25,
+          "key": 37,
+          "vel": 92
+        },
+        {
+          "beat": 3.0,
+          "len": 0.25,
+          "key": 37,
+          "vel": 98
+        },
+        {
+          "beat": 3.5,
+          "len": 0.25,
+          "key": 37,
+          "vel": 60
+        },
+        {
+          "beat": 5.0,
+          "len": 0.25,
+          "key": 37,
+          "vel": 92
+        },
+        {
+          "beat": 7.0,
+          "len": 0.25,
+          "key": 37,
+          "vel": 98
+        },
+        {
+          "beat": 7.5,
+          "len": 0.25,
+          "key": 37,
+          "vel": 60
+        },
+        {
+          "beat": 9.0,
+          "len": 0.25,
+          "key": 37,
+          "vel": 92
+        },
+        {
+          "beat": 11.0,
+          "len": 0.25,
+          "key": 37,
+          "vel": 98
+        },
+        {
+          "beat": 11.5,
+          "len": 0.25,
+          "key": 37,
+          "vel": 60
+        },
+        {
+          "beat": 13.0,
+          "len": 0.25,
+          "key": 37,
+          "vel": 92
+        },
+        {
+          "beat": 15.0,
+          "len": 0.25,
+          "key": 37,
+          "vel": 98
+        },
+        {
+          "beat": 15.5,
+          "len": 0.25,
+          "key": 37,
+          "vel": 60
+        }
+      ],
+      "automation": [
+        {
+          "beat": 0.0,
+          "value": 0.3937007874015748
+        },
+        {
+          "beat": 16.0,
+          "value": 0.5511811023622047
+        }
+      ]
+    },
+    {
+      "id": "tick",
+      "voice": "tick",
+      "gain": 0.67,
+      "pan": 0.15,
+      "tone": 0.36,
+      "space": 0.03,
+      "mute": false,
+      "drum": {
+        "noise": 0.2,
+        "strike": 0.55,
+        "damping": 0.63,
+        "decay_ms": 110.0,
+        "tune_semitones": 0.0,
+        "body": 0.65
+      },
+      "notes": [
+        {
+          "beat": 0.0,
+          "len": 0.125,
+          "key": 44,
+          "vel": 54
+        },
+        {
+          "beat": 0.5,
+          "len": 0.125,
+          "key": 44,
+          "vel": 70
+        },
+        {
+          "beat": 1.0,
+          "len": 0.125,
+          "key": 44,
+          "vel": 54
+        },
+        {
+          "beat": 1.5,
+          "len": 0.125,
+          "key": 44,
+          "vel": 70
+        },
+        {
+          "beat": 2.0,
+          "len": 0.125,
+          "key": 44,
+          "vel": 54
+        },
+        {
+          "beat": 2.5,
+          "len": 0.125,
+          "key": 44,
+          "vel": 70
+        },
+        {
+          "beat": 3.0,
+          "len": 0.125,
+          "key": 44,
+          "vel": 54
+        },
+        {
+          "beat": 3.5,
+          "len": 0.125,
+          "key": 44,
+          "vel": 70
+        },
+        {
+          "beat": 4.0,
+          "len": 0.125,
+          "key": 44,
+          "vel": 54
+        },
+        {
+          "beat": 4.5,
+          "len": 0.125,
+          "key": 44,
+          "vel": 70
+        },
+        {
+          "beat": 5.0,
+          "len": 0.125,
+          "key": 44,
+          "vel": 54
+        },
+        {
+          "beat": 5.5,
+          "len": 0.125,
+          "key": 44,
+          "vel": 70
+        },
+        {
+          "beat": 6.0,
+          "len": 0.125,
+          "key": 44,
+          "vel": 54
+        },
+        {
+          "beat": 6.5,
+          "len": 0.125,
+          "key": 44,
+          "vel": 70
+        },
+        {
+          "beat": 7.0,
+          "len": 0.125,
+          "key": 44,
+          "vel": 54
+        },
+        {
+          "beat": 7.5,
+          "len": 0.125,
+          "key": 44,
+          "vel": 70
+        },
+        {
+          "beat": 8.0,
+          "len": 0.125,
+          "key": 44,
+          "vel": 54
+        },
+        {
+          "beat": 8.5,
+          "len": 0.125,
+          "key": 44,
+          "vel": 70
+        },
+        {
+          "beat": 9.0,
+          "len": 0.125,
+          "key": 44,
+          "vel": 54
+        },
+        {
+          "beat": 9.5,
+          "len": 0.125,
+          "key": 44,
+          "vel": 70
+        },
+        {
+          "beat": 10.0,
+          "len": 0.125,
+          "key": 44,
+          "vel": 54
+        },
+        {
+          "beat": 10.5,
+          "len": 0.125,
+          "key": 44,
+          "vel": 70
+        },
+        {
+          "beat": 11.0,
+          "len": 0.125,
+          "key": 44,
+          "vel": 54
+        },
+        {
+          "beat": 11.5,
+          "len": 0.125,
+          "key": 44,
+          "vel": 70
+        },
+        {
+          "beat": 12.0,
+          "len": 0.125,
+          "key": 44,
+          "vel": 54
+        },
+        {
+          "beat": 12.5,
+          "len": 0.125,
+          "key": 44,
+          "vel": 70
+        },
+        {
+          "beat": 13.0,
+          "len": 0.125,
+          "key": 44,
+          "vel": 54
+        },
+        {
+          "beat": 13.5,
+          "len": 0.125,
+          "key": 44,
+          "vel": 70
+        },
+        {
+          "beat": 14.0,
+          "len": 0.125,
+          "key": 44,
+          "vel": 54
+        },
+        {
+          "beat": 14.5,
+          "len": 0.125,
+          "key": 44,
+          "vel": 70
+        },
+        {
+          "beat": 15.0,
+          "len": 0.125,
+          "key": 44,
+          "vel": 54
+        },
+        {
+          "beat": 15.5,
+          "len": 0.125,
+          "key": 44,
+          "vel": 70
+        }
+      ],
+      "automation": [
+        {
+          "beat": 0.0,
+          "value": 0.6299212598425197
+        },
+        {
+          "beat": 8.0,
+          "value": 0.31496062992125984
+        },
+        {
+          "beat": 16.0,
+          "value": 0.6299212598425197
+        }
+      ]
+    }
+  ]
+}

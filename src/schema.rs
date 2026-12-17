@@ -1,0 +1,2572 @@
+//! `schema [NAME]`: JSON Schema (2020-12) for the project format and for the
+//! JSON input of every command, built from the constants and catalogs the
+//! validators themselves read, so the description cannot drift from the code
+//! without a test noticing.
+//!
+//! Only a small subset of keywords is used (`KEYWORDS`). Rules that subset
+//! cannot state (one field depending on another, references to ids, byte
+//! lengths) are written as `$comment` beginning `cross-field:` on the field
+//! they concern, and collected in `NOTES`.
+//!
+//! `explain` reuses the same schema to say where a refused input is wrong
+//! when serde refuses it: serde reports a line and column, an agent needs the
+//! field, where it is and what is allowed. It only describes a refusal; it
+//! never decides one.
+use crate::{
+    control::{self, Param},
+    edit, memory, model, new, pattern, recipes, timing,
+};
+use serde_json::{Map, Value, json};
+
+mod examples;
+mod explain;
+pub(crate) use explain::{explain, kind};
+
+/// The longest capture `preview` allows, in frames (32 s at 48 kHz); its
+/// module's tests compare this with its own constants.
+const PREVIEW_FRAMES: u64 = 32 * 48_000;
+
+pub(crate) const DIALECT: &str = "https://json-schema.org/draft/2020-12/schema";
+
+/// Every keyword the schemas use. Annotations (`title`, `description`,
+/// `default`, `examples`, `$comment`) never affect validity.
+pub(crate) const KEYWORDS: [&str; 27] = [
+    "$schema",
+    "$defs",
+    "$ref",
+    "$comment",
+    "title",
+    "description",
+    "default",
+    "examples",
+    "type",
+    "const",
+    "enum",
+    "properties",
+    "required",
+    "additionalProperties",
+    "items",
+    "minItems",
+    "maxItems",
+    "minProperties",
+    "maxProperties",
+    "minimum",
+    "maximum",
+    "exclusiveMinimum",
+    "minLength",
+    "maxLength",
+    "pattern",
+    "oneOf",
+    "allOf",
+];
+
+/// Constraints beyond the keyword subset, in words. Each also sits as a
+/// `cross-field:` `$comment` on the field it concerns.
+const NOTES: [&str; 18] = [
+    "Integers: every field of type integer must be written as an integer literal (1, not 1.0 or 1e0). A standard JSON Schema validator accepts 1.0 as an integer; PHYZOME does not.",
+    "Patterns use only ^, $, character classes and {m,n} counts, so any regular-expression engine reads them the same way.",
+    "maxLength counts characters; the title is limited to 256 UTF-8 bytes and must contain something other than whitespace and no control characters. Reference titles in preferences: 1..=128 bytes, no outer spaces or control characters, distinct.",
+    "Ids are unique within their list: layers, gestures of a layer, sections, motifs, locks, preference tags (across prefer and avoid), markers.",
+    "References must exist: a layer named by an edit, lock, pattern held, recipe or request; a note index; a lane, gesture, section, motif or lock to remove; a take name.",
+    "Length: beats is at most 2 × bpm (120 seconds). Every note ends by beats (beat + len, on MIDI ticks of 1/480 beat, at least one tick long); automation, lane and gesture points, sections, motifs and lock windows lie within it. Notes on one layer may not overlap on the same key. Summed note lengths are at most 1800 seconds, before and after rounding to ticks.",
+    "Voice: a synth patch only on poly, round or velvet (thickness and pwm on velvet only, and then required); a drum patch only on thump, rim or tick; each lane, gesture link and performance field only on the voices listed for it in `phyzome params`.",
+    "Curves: automation (CC1) points increase on distinct MIDI ticks; lane and gesture points increase on distinct 48 kHz frames, the last point is linear (curve omitted), c1 and c2 come with bezier only and bezier needs both. One writer (lane or gesture link) per parameter per layer. A link's from and to differ.",
+    "Totals per project: 8192 notes, 8192 automation points, 8192 lane and gesture points, 1024 motif notes.",
+    "Locks: time locks need start and end and may omit layer; layer locks take no start or end; other kinds take both or neither. A lock blocks tempo, length and seed changes and adding or removing layers.",
+    "Preferences: at least one of references, prefer or avoid is nonempty.",
+    "new: exactly one of beats or bars; beats_per_bar only with bars; bars × beats_per_bar at most 2 × bpm.",
+    "pattern: exactly one source (key, chord or held, held naming another layer); key takes octaves 1; range low <= high and at least one source pitch inside it; start < end <= beats, step and both ends on the 480 PPQ grid, at most 8192 slots; gate × step at least one tick; vary < vel <= 127 - vary; with X in rhythm, accent > vel + vary; euclid hits <= steps, steps >= 1; custom order indexes below the number of sounding keys.",
+    "velocity, replay: the resulting vel stays in 1..=127 and transposed keys in 0..=127; replay omit indexes are distinct and leave at least one note.",
+    "Windows: start < end in velocity, capture, sections, suggest (from < at < beats), audition and preview (end at most the score's beats); fit bpm_min <= bpm_max; marker at and fade_seconds at most seconds; seconds at least one frame (1/48000 s); preview window 0.1..16 s and at most 32 s with loops, edits in frame order inside the capture, live only with paced.",
+    "audition: match and gap_seconds only with compare; solo and mute name layers of the score once each and leave one to hear.",
+    "recipes: layer, start, end, values only with an id; start and end only for timed recipes, 0 <= start < end <= 600; values names depend on the recipe; bpm, ranges and points only for gain_ranges, which also needs layer and either values.gain or points. The query is at most 4096 bytes without points.",
+    "take mix: layers maps layer ids of the base to take names (or @current) of the same tempo, length and seed.",
+];
+
+fn num(min: f64, max: f64) -> Value {
+    json!({"type": "number", "minimum": min, "maximum": max})
+}
+fn above(min: f64) -> Value {
+    json!({"type": "number", "exclusiveMinimum": min})
+}
+fn number() -> Value {
+    json!({"type": "number"})
+}
+fn int(min: i64, max: u64) -> Value {
+    json!({"type": "integer", "minimum": min, "maximum": max})
+}
+fn string() -> Value {
+    json!({"type": "string"})
+}
+fn boolean() -> Value {
+    json!({"type": "boolean"})
+}
+fn strings(values: &[&str]) -> Value {
+    json!({"type": "string", "enum": values})
+}
+fn rf(name: &str) -> Value {
+    json!({"$ref": format!("#/$defs/{name}")})
+}
+fn list(items: Value, min: usize, max: Option<usize>) -> Value {
+    let mut v = json!({"type": "array", "items": items});
+    if min > 0 {
+        v["minItems"] = min.into();
+    }
+    if let Some(max) = max {
+        v["maxItems"] = max.into();
+    }
+    v
+}
+fn object(props: Vec<(&str, Value)>, required: &[&str]) -> Value {
+    let mut properties = Map::new();
+    for (k, v) in props {
+        properties.insert(k.into(), v);
+    }
+    json!({"type": "object", "properties": properties, "required": required,
+           "additionalProperties": false})
+}
+fn with(mut v: Value, key: &str, value: impl Into<Value>) -> Value {
+    v[key] = value.into();
+    v
+}
+fn cross(v: Value, text: &str) -> Value {
+    with(v, "$comment", format!("cross-field: {text}"))
+}
+fn doc(v: Value, text: &str) -> Value {
+    with(v, "description", text)
+}
+fn dflt(v: Value, default: impl Into<Value>) -> Value {
+    with(v, "default", default)
+}
+fn limits(table: &model::Limits, name: &str) -> Value {
+    let (min, max) = model::limit(table, name);
+    num(min, max)
+}
+fn bass_mono() -> Value {
+    dflt(
+        json!({"oneOf": [{"type": "number", "const": 0}, num(model::BASS_MONO_HZ[0], model::BASS_MONO_HZ[1])]}),
+        0,
+    )
+}
+fn beats() -> Value {
+    cross(
+        num(1. / f64::from(model::PPQ), model::MAX_BEATS),
+        "at most 2 × bpm (120 seconds before the tail)",
+    )
+}
+fn id(text: &str) -> Value {
+    cross(rf("id"), text)
+}
+
+/// A lane or gesture point whose value lies in `min..=max`: the shared
+/// `native_point` with the value's range added.
+fn native_point(min: f64, max: f64) -> Value {
+    json!({"allOf": [rf("native_point"), {"properties": {"value": num(min, max)}}]})
+}
+
+fn native_point_def() -> Value {
+    object(
+        vec![
+            (
+                "beat",
+                cross(
+                    num(0., model::MAX_BEATS),
+                    "at most the score's beats; increasing on distinct 48 kHz frames",
+                ),
+            ),
+            (
+                "value",
+                doc(number(), "the range depends on the param or use; see allOf"),
+            ),
+            (
+                "curve",
+                cross(
+                    dflt(strings(&control::CURVES), "linear"),
+                    "the last point's curve is linear (omit it); bezier needs c1 and c2",
+                ),
+            ),
+            (
+                "c1",
+                cross(num(0., 1.), "only, and required, with curve bezier"),
+            ),
+            (
+                "c2",
+                cross(num(0., 1.), "only, and required, with curve bezier"),
+            ),
+        ],
+        &["beat", "value"],
+    )
+}
+
+/// One branch per native parameter, so each value range is exact.
+fn per_param(make: impl Fn(Param, f64, f64) -> Value) -> Value {
+    let branches: Vec<Value> = Param::ALL
+        .iter()
+        .map(|p| {
+            let spec = p.spec();
+            make(*p, spec.min, spec.max)
+        })
+        .collect();
+    json!({"oneOf": branches})
+}
+
+fn layer_spec_props() -> Vec<(&'static str, Value)> {
+    let defaulted = |name| {
+        let (min, max) = model::limit(model::LAYER_LIMITS, name);
+        doc(
+            num(min, max),
+            "default: the voice's default (schema new: defaults)",
+        )
+    };
+    vec![
+        ("id", id("unique among the project's layers")),
+        ("voice", strings(&model::VOICES)),
+        ("gain", defaulted("gain")),
+        (
+            "pan",
+            dflt(limits(model::LAYER_LIMITS, "pan"), new::DEFAULT_PAN),
+        ),
+        ("tone", defaulted("tone")),
+        ("space", defaulted("space")),
+    ]
+}
+
+fn defs() -> Map<String, Value> {
+    let mut d = Map::new();
+    let mut def = |name: &str, v: Value| {
+        d.insert(name.into(), v);
+    };
+    def(
+        "id",
+        doc(
+            json!({"type": "string", "pattern": model::ID_PATTERN}),
+            "a lowercase letter, then up to 31 lowercase letters, digits or _",
+        ),
+    );
+    def(
+        "note",
+        cross(
+            object(
+                vec![
+                    (
+                        "beat",
+                        cross(
+                            num(0., model::MAX_BEATS),
+                            "before the score's (or motif's) beats",
+                        ),
+                    ),
+                    (
+                        "len",
+                        cross(
+                            with(above(0.), "maximum", model::MAX_BEATS),
+                            "at least one MIDI tick (1/480 beat) once start and end round to ticks; beat + len at most the beats",
+                        ),
+                    ),
+                    ("key", int(0, 127)),
+                    ("vel", int(1, 127)),
+                ],
+                &["beat", "len", "key", "vel"],
+            ),
+            "notes on the same key of one layer may not overlap",
+        ),
+    );
+    def("native_point", native_point_def());
+    def(
+        "cc1_point",
+        object(
+            vec![
+                (
+                    "beat",
+                    cross(
+                        num(0., model::MAX_BEATS),
+                        "at most the score's beats; increasing on distinct MIDI ticks",
+                    ),
+                ),
+                ("value", num(0., 1.)),
+            ],
+            &["beat", "value"],
+        ),
+    );
+    def(
+        "lane",
+        cross(
+            per_param(|p, min, max| {
+                object(
+                    vec![
+                        ("param", json!({"const": p.id()})),
+                        (
+                            "points",
+                            list(native_point(min, max), 1, Some(control::MAX_CURVE)),
+                        ),
+                    ],
+                    &["param", "points"],
+                )
+            }),
+            "the param must be available on the layer's voice; one lane or gesture link per param per layer",
+        ),
+    );
+    def(
+        "link",
+        cross(
+            per_param(|p, min, max| {
+                object(
+                    vec![
+                        ("param", json!({"const": p.id()})),
+                        ("from", num(min, max)),
+                        ("to", cross(num(min, max), "differs from from")),
+                    ],
+                    &["param", "from", "to"],
+                )
+            }),
+            "the param must be available on the layer's voice; one lane or gesture link per param per layer",
+        ),
+    );
+    def(
+        "gesture",
+        object(
+            vec![
+                ("id", id("unique among the layer's gestures")),
+                (
+                    "points",
+                    list(native_point(0., 1.), 1, Some(control::MAX_CURVE)),
+                ),
+                ("links", list(rf("link"), 1, None)),
+            ],
+            &["id", "points", "links"],
+        ),
+    );
+    let mut synth: Vec<(&str, Value)> = model::SYNTH_LIMITS
+        .iter()
+        .map(|(name, min, max)| {
+            let v = num(*min, *max);
+            let v = if matches!(*name, "thickness" | "pwm") {
+                cross(v, "velvet only, and required on velvet")
+            } else {
+                v
+            };
+            (*name, v)
+        })
+        .collect();
+    synth.push(("lfo_target", strings(&model::TARGETS)));
+    synth.push(("lfo_wave", strings(&model::WAVES)));
+    def(
+        "synth",
+        doc(
+            object(
+                synth,
+                &[
+                    "lfo_hz",
+                    "lfo_depth",
+                    "lfo_target",
+                    "lfo_wave",
+                    "detune_cents",
+                    "drive",
+                    "attack_ms",
+                    "release_ms",
+                ],
+            ),
+            "the patch of a poly, round or velvet layer; omit it for the voice's defaults",
+        ),
+    );
+    let drum: Vec<(&str, Value)> = model::DRUM_LIMITS
+        .iter()
+        .map(|(name, min, max)| (*name, num(*min, *max)))
+        .collect();
+    let names: Vec<&str> = model::DRUM_LIMITS.iter().map(|(n, ..)| *n).collect();
+    def(
+        "drum",
+        doc(
+            object(drum, &names),
+            "the patch of a thump, rim or tick layer; omit it for the voice's defaults",
+        ),
+    );
+    let catalog = control::Performance::catalog();
+    let mut performance = vec![];
+    for (name, spec) in catalog.as_object().unwrap() {
+        let voices = spec["voices"].as_array().unwrap();
+        let v = match (spec["min"].as_f64(), spec["max"].as_f64()) {
+            (Some(min), Some(max)) => dflt(num(min, max), spec["default"].clone()),
+            _ => dflt(boolean(), false),
+        };
+        let v = if voices.len() < model::VOICES.len() {
+            let names: Vec<&str> = voices.iter().filter_map(Value::as_str).collect();
+            cross(
+                v,
+                &format!(
+                    "anything but the default only on {}{}",
+                    names.join(", "),
+                    if name == "glide_ms" {
+                        "; nonzero only with legato"
+                    } else {
+                        ""
+                    }
+                ),
+            )
+        } else {
+            v
+        };
+        performance.push((name.as_str(), v));
+    }
+    def("performance", object(performance, &[]));
+    def(
+        "layer",
+        object(
+            vec![
+                ("id", id("unique among the project's layers")),
+                (
+                    "voice",
+                    cross(
+                        strings(&model::VOICES),
+                        "decides which of synth, drum, lanes, gestures and performance fields the layer may have",
+                    ),
+                ),
+                ("gain", limits(model::LAYER_LIMITS, "gain")),
+                ("pan", limits(model::LAYER_LIMITS, "pan")),
+                ("width", dflt(limits(model::LAYER_LIMITS, "width"), 1)),
+                ("bass_mono_hz", bass_mono()),
+                ("tone", limits(model::LAYER_LIMITS, "tone")),
+                ("space", limits(model::LAYER_LIMITS, "space")),
+                ("mute", boolean()),
+                ("synth", cross(rf("synth"), "only on poly, round or velvet")),
+                ("drum", cross(rf("drum"), "only on thump, rim or tick")),
+                ("performance", rf("performance")),
+                (
+                    "lanes",
+                    cross(list(rf("lane"), 0, None), "one writer per param"),
+                ),
+                (
+                    "gestures",
+                    cross(
+                        list(rf("gesture"), 0, None),
+                        "unique gesture ids; one writer per param",
+                    ),
+                ),
+                (
+                    "notes",
+                    cross(
+                        list(rf("note"), 0, Some(model::MAX_NOTES)),
+                        "8192 notes in the whole project",
+                    ),
+                ),
+                (
+                    "automation",
+                    cross(
+                        list(rf("cc1_point"), 0, Some(model::MAX_AUTOMATION)),
+                        "8192 automation points in the whole project",
+                    ),
+                ),
+            ],
+            &[
+                "id",
+                "voice",
+                "gain",
+                "pan",
+                "tone",
+                "space",
+                "mute",
+                "notes",
+                "automation",
+            ],
+        ),
+    );
+    let window = |what: &str| -> [(&'static str, Value); 2] {
+        [
+            (
+                "start",
+                cross(num(0., model::MAX_BEATS), &format!("below end; {what}")),
+            ),
+            (
+                "end",
+                cross(
+                    with(above(0.), "maximum", model::MAX_BEATS),
+                    &format!("above start; {what}"),
+                ),
+            ),
+        ]
+    };
+    let [start, end] = window("end at most the score's beats");
+    def(
+        "section",
+        object(
+            vec![("id", id("unique among sections")), start, end],
+            &["id", "start", "end"],
+        ),
+    );
+    def(
+        "motif",
+        object(
+            vec![
+                ("id", id("unique among motifs")),
+                (
+                    "beats",
+                    cross(
+                        with(above(0.), "maximum", model::MAX_BEATS),
+                        "at most the score's beats; notes end by it",
+                    ),
+                ),
+                (
+                    "notes",
+                    cross(
+                        list(rf("note"), 1, Some(memory::MOTIF_NOTES)),
+                        "1024 motif notes in total",
+                    ),
+                ),
+            ],
+            &["id", "beats", "notes"],
+        ),
+    );
+    let [start, end] = window(
+        "end at most the score's beats; time locks need both, layer locks take neither, others both or neither",
+    );
+    def(
+        "lock",
+        object(
+            vec![
+                ("id", id("unique among locks")),
+                (
+                    "kind",
+                    cross(
+                        strings(&memory::KINDS),
+                        "decides whether layer, start and end are allowed",
+                    ),
+                ),
+                (
+                    "layer",
+                    id("an existing layer; only time locks may omit it"),
+                ),
+                start,
+                end,
+            ],
+            &["id", "kind"],
+        ),
+    );
+    let tags = |text: &str| list(id(text), 0, Some(memory::PREFERENCES));
+    def(
+        "preferences",
+        cross(
+            object(
+                vec![
+                    (
+                        "references",
+                        list(
+                            cross(
+                                json!({"type": "string", "minLength": 1, "maxLength": 128}),
+                                "1..=128 bytes, no control characters or outer spaces, distinct",
+                            ),
+                            0,
+                            Some(memory::PREFERENCES),
+                        ),
+                    ),
+                    ("prefer", tags("distinct across prefer and avoid")),
+                    ("avoid", tags("distinct across prefer and avoid")),
+                ],
+                &[],
+            ),
+            "at least one list is nonempty",
+        ),
+    );
+    def(
+        "memory",
+        object(
+            vec![
+                ("sections", list(rf("section"), 0, Some(memory::SECTIONS))),
+                ("motifs", list(rf("motif"), 0, Some(memory::MOTIFS))),
+                ("locks", list(rf("lock"), 0, Some(memory::LOCKS))),
+                ("preferences", rf("preferences")),
+            ],
+            &[],
+        ),
+    );
+    def(
+        "project",
+        object(
+            vec![
+                (
+                    "version",
+                    doc(
+                        json!({"type": "integer", "const": 1}),
+                        "The project FORMAT version, always 1. Not the tool version: that is `version` in the output of `--version` and `schema`.",
+                    ),
+                ),
+                (
+                    "title",
+                    cross(
+                        json!({"type": "string", "minLength": 1, "maxLength": model::TITLE_BYTES}),
+                        "at most 256 UTF-8 bytes; not only whitespace; no control characters",
+                    ),
+                ),
+                (
+                    "bpm",
+                    cross(
+                        num(model::BPM[0], model::BPM[1]),
+                        "beats is at most 2 × bpm",
+                    ),
+                ),
+                ("beats", beats()),
+                ("seed", int(0, u64::MAX)),
+                (
+                    "layers",
+                    cross(
+                        list(rf("layer"), 1, Some(model::MAX_LAYERS)),
+                        "unique layer ids",
+                    ),
+                ),
+                ("memory", rf("memory")),
+            ],
+            &["version", "title", "bpm", "beats", "seed", "layers"],
+        ),
+    );
+    def(
+        "layer_spec",
+        doc(
+            object(layer_spec_props(), &["id", "voice"]),
+            "A starting layer: no notes; the voice's patch; omitted gain, tone and space take the voice's defaults, pan 0.",
+        ),
+    );
+    def("pattern", pattern_def());
+    def("edit_op", edit_op());
+    def(
+        "marker",
+        object(
+            vec![
+                (
+                    "id",
+                    cross(
+                        json!({"type": "string", "pattern": timing::MARKER_PATTERN}),
+                        "unique among markers",
+                    ),
+                ),
+                (
+                    "at",
+                    cross(
+                        num(0., timing::MAX_SECONDS),
+                        "seconds from the start, at most seconds",
+                    ),
+                ),
+                ("land", strings(&timing::LANDS)),
+            ],
+            &["id", "at"],
+        ),
+    );
+    for (name, v) in d.iter_mut() {
+        describe_fields(v, name);
+    }
+    d
+}
+
+fn pattern_def() -> Value {
+    use pattern::{MAX_CYCLE, defaults as p};
+    let p = p();
+    let source = "exactly one source: key, chord or held";
+    object(
+        vec![
+            ("layer", id("an existing layer")),
+            (
+                "start",
+                cross(num(0., model::MAX_BEATS), "below end; on the 480 PPQ grid"),
+            ),
+            (
+                "end",
+                cross(
+                    with(above(0.), "maximum", model::MAX_BEATS),
+                    "above start, at most the score's beats; on the 480 PPQ grid",
+                ),
+            ),
+            (
+                "step",
+                cross(
+                    with(above(0.), "maximum", model::MAX_BEATS),
+                    "at most the score's beats; on the 480 PPQ grid; at most 8192 slots",
+                ),
+            ),
+            (
+                "key",
+                cross(int(0, 127), &format!("{source}; key takes octaves 1")),
+            ),
+            (
+                "chord",
+                cross(
+                    list(int(0, 127), 1, Some(MAX_CYCLE)),
+                    &format!("{source}; distinct keys"),
+                ),
+            ),
+            (
+                "held",
+                id(&format!("{source}; a different, existing layer")),
+            ),
+            (
+                "order",
+                cross(
+                    dflt(
+                        json!({"oneOf": [strings(&pattern::ORDERS), list(int(0, 127), 1, Some(MAX_CYCLE))]}),
+                        p["order"].clone(),
+                    ),
+                    "custom indexes below the number of sounding keys",
+                ),
+            ),
+            (
+                "octave",
+                cross(
+                    dflt(int(-3, 3), p["octave"].clone()),
+                    "at least one source pitch stays inside range",
+                ),
+            ),
+            (
+                "octaves",
+                cross(dflt(int(1, 4), p["octaves"].clone()), "1 with key"),
+            ),
+            (
+                "range",
+                cross(
+                    dflt(list(int(0, 127), 2, Some(2)), p["range"].clone()),
+                    "[low, high]: low <= high, at least one source pitch inside",
+                ),
+            ),
+            ("phase", dflt(strings(&pattern::PHASES), p["phase"].clone())),
+            (
+                "rhythm",
+                dflt(
+                    json!({"type": "string", "pattern": pattern::RHYTHM_PATTERN}),
+                    p["rhythm"].clone(),
+                ),
+            ),
+            (
+                "euclid",
+                cross(
+                    list(int(0, MAX_CYCLE as u64), 2, Some(2)),
+                    "[hits, steps]: hits <= steps, steps at least 1",
+                ),
+            ),
+            ("rotate", dflt(int(0, MAX_CYCLE as u64 - 1), 0)),
+            (
+                "gate",
+                cross(
+                    dflt(
+                        json!({"type": "number", "exclusiveMinimum": 0, "maximum": 1}),
+                        p["gate"].clone(),
+                    ),
+                    "gate × step rounds to at least one tick",
+                ),
+            ),
+            (
+                "vel",
+                cross(
+                    dflt(int(1, 127), p["vel"].clone()),
+                    "vary < vel <= 127 - vary; with X in rhythm, below accent - vary",
+                ),
+            ),
+            (
+                "accent",
+                cross(
+                    dflt(int(1, 127), p["accent"].clone()),
+                    "with X in rhythm, above vel + vary",
+                ),
+            ),
+            ("omit", dflt(num(0., 1.), 0)),
+            (
+                "vary",
+                cross(dflt(int(0, 12), 0), "vel ± vary stays in 1..=127"),
+            ),
+            ("seed", doc(int(0, u64::MAX), "default: the project's seed")),
+        ],
+        &["layer", "start", "end", "step"],
+    )
+}
+
+fn op(name: &str, mut props: Vec<(&str, Value)>, required: &[&str]) -> Value {
+    props.insert(0, ("op", json!({"const": name})));
+    let mut req = vec!["op"];
+    req.extend_from_slice(required);
+    object(props, &req)
+}
+
+fn edit_op() -> Value {
+    let layer = || ("layer", id("an existing layer"));
+    let index = || {
+        (
+            "index",
+            cross(
+                int(0, model::MAX_NOTES as u64 - 1),
+                "an existing note index of the layer, after earlier ops",
+            ),
+        )
+    };
+    let exists = |what: &str| ("id", id(&format!("an existing {what}")));
+    let delta = |name: &'static str, what: &str| (name, cross(dflt(int(-128, 127), 0), what));
+    // `set`: one branch per param, so each value has its own type and range.
+    let mut set = vec![];
+    for (group, needs) in [
+        (&edit::SET_LAYER[..], None),
+        (
+            &edit::SET_SYNTH[..],
+            Some("a layer whose voice is poly, round or velvet (thickness and pwm: velvet)"),
+        ),
+        (
+            &edit::SET_DRUM[..],
+            Some("a layer whose voice is thump, rim or tick"),
+        ),
+    ] {
+        for &param in group {
+            let value = match param {
+                "bass_mono_hz" => bass_mono(),
+                "mute" => boolean(),
+                "voice" => doc(
+                    strings(&model::VOICES),
+                    "a new voice resets synth and drum to its defaults",
+                ),
+                "lfo_target" => strings(&model::TARGETS),
+                "lfo_wave" => strings(&model::WAVES),
+                p if model::LAYER_LIMITS.iter().any(|(n, ..)| *n == p) => {
+                    limits(model::LAYER_LIMITS, p)
+                }
+                p if model::SYNTH_LIMITS.iter().any(|(n, ..)| *n == p) => {
+                    limits(model::SYNTH_LIMITS, p)
+                }
+                p => limits(model::DRUM_LIMITS, p),
+            };
+            let target = match needs {
+                Some(text) => ("layer", id(text)),
+                None => layer(),
+            };
+            set.push(op(
+                "set",
+                vec![target, ("param", json!({"const": param})), ("value", value)],
+                &["layer", "param", "value"],
+            ));
+        }
+    }
+    let set = json!({"type": "object", "properties": {"op": {"const": "set"}}, "required": ["op"],
+                     "oneOf": set});
+    let mut add = layer_spec_props();
+    add[0].1 = id("unique among the project's layers");
+    let ops = vec![
+        set,
+        op(
+            "insert",
+            vec![layer(), ("note", rf("note"))],
+            &["layer", "note"],
+        ),
+        op(
+            "modify",
+            vec![layer(), index(), ("note", rf("note"))],
+            &["layer", "index", "note"],
+        ),
+        op("remove", vec![layer(), index()], &["layer", "index"]),
+        op(
+            "automation",
+            vec![
+                layer(),
+                (
+                    "points",
+                    list(rf("cc1_point"), 0, Some(model::MAX_AUTOMATION)),
+                ),
+            ],
+            &["layer", "points"],
+        ),
+        op(
+            "lane",
+            vec![layer(), ("lane", rf("lane"))],
+            &["layer", "lane"],
+        ),
+        op(
+            "remove_lane",
+            vec![
+                layer(),
+                (
+                    "param",
+                    cross(strings(&params()), "an existing lane of the layer"),
+                ),
+            ],
+            &["layer", "param"],
+        ),
+        op(
+            "gesture",
+            vec![layer(), ("gesture", rf("gesture"))],
+            &["layer", "gesture"],
+        ),
+        op(
+            "remove_gesture",
+            vec![layer(), exists("gesture of the layer")],
+            &["layer", "id"],
+        ),
+        op(
+            "performance",
+            vec![layer(), ("performance", rf("performance"))],
+            &["layer", "performance"],
+        ),
+        op("clear_performance", vec![layer()], &["layer"]),
+        op(
+            "velocity",
+            vec![
+                layer(),
+                (
+                    "start",
+                    cross(
+                        num(0., model::MAX_BEATS),
+                        "below end; at least one note starts in [start, end)",
+                    ),
+                ),
+                (
+                    "end",
+                    cross(
+                        with(above(0.), "maximum", model::MAX_BEATS),
+                        "above start, at most the score's beats",
+                    ),
+                ),
+                (
+                    "delta",
+                    cross(int(-128, 127), "every changed vel stays in 1..=127"),
+                ),
+            ],
+            &["layer", "start", "end", "delta"],
+        ),
+        op(
+            "tempo",
+            vec![(
+                "bpm",
+                cross(
+                    num(model::BPM[0], model::BPM[1]),
+                    "beats at most 2 × bpm; refused under any lock",
+                ),
+            )],
+            &["bpm"],
+        ),
+        op(
+            "length",
+            vec![(
+                "beats",
+                cross(
+                    beats(),
+                    "every note, curve, section and motif fits; refused under any lock",
+                ),
+            )],
+            &["beats"],
+        ),
+        op("section", vec![("section", rf("section"))], &["section"]),
+        op("remove_section", vec![exists("section")], &["id"]),
+        op(
+            "capture",
+            vec![
+                ("id", id("a new motif id")),
+                layer(),
+                (
+                    "start",
+                    cross(
+                        num(0., model::MAX_BEATS),
+                        "below end; no note crosses start or end",
+                    ),
+                ),
+                (
+                    "end",
+                    cross(
+                        with(above(0.), "maximum", model::MAX_BEATS),
+                        "above start, at most the score's beats",
+                    ),
+                ),
+            ],
+            &["id", "layer", "start", "end"],
+        ),
+        op(
+            "replay",
+            vec![
+                exists("motif"),
+                layer(),
+                (
+                    "start",
+                    cross(
+                        num(0., model::MAX_BEATS),
+                        "start + the motif's beats at most the score's beats",
+                    ),
+                ),
+                delta("transpose", "every key stays in 0..=127"),
+                delta("velocity_delta", "every vel stays in 1..=127"),
+                (
+                    "omit",
+                    cross(
+                        dflt(
+                            list(int(0, memory::MOTIF_NOTES as u64 - 1), 0, None),
+                            json!([]),
+                        ),
+                        "distinct indexes of the motif's notes; at least one note left",
+                    ),
+                ),
+                ("replace", dflt(boolean(), false)),
+            ],
+            &["id", "layer", "start"],
+        ),
+        op("remove_motif", vec![exists("motif")], &["id"]),
+        op("lock", vec![("lock", rf("lock"))], &["lock"]),
+        op("unlock", vec![exists("lock")], &["id"]),
+        op(
+            "preferences",
+            vec![("preferences", rf("preferences"))],
+            &["preferences"],
+        ),
+        op("reset_preferences", vec![], &[]),
+        op("pattern", vec![("pattern", rf("pattern"))], &["pattern"]),
+        doc(
+            op("add_layer", add, &["id", "voice"]),
+            "a new, empty layer at the end, set up as new sets up a starting layer; refused under any lock",
+        ),
+        doc(
+            op(
+                "remove_layer",
+                vec![("layer", id("an existing layer, not the only one"))],
+                &["layer"],
+            ),
+            "refused under any lock",
+        ),
+    ];
+    json!({"oneOf": ops})
+}
+
+fn params() -> Vec<&'static str> {
+    Param::ALL.iter().map(|p| p.id()).collect()
+}
+
+/// The common fields of `fit JSON`, `fit FILE JSON` and `deliver`.
+fn timing_props() -> Vec<(&'static str, Value)> {
+    use timing::*;
+    vec![
+        (
+            "seconds",
+            cross(
+                json!({"type": "number", "exclusiveMinimum": 0, "maximum": MAX_SECONDS}),
+                "at least one frame (1/48000 s)",
+            ),
+        ),
+        ("markers", list(rf("marker"), 0, Some(MAX_MARKERS))),
+        (
+            "tolerance_ms",
+            dflt(num(TOLERANCE_MS[0], TOLERANCE_MS[1]), DEFAULT_TOLERANCE_MS),
+        ),
+        ("subdivision", dflt(int(1, MAX_SUBDIVISION as u64), 1)),
+        ("beats_per_bar", dflt(int(1, MAX_BEATS_PER_BAR as u64), 4)),
+        ("land", dflt(strings(&LANDS), "grid")),
+    ]
+}
+
+fn finish_props(deliver: bool) -> Vec<(&'static str, Value)> {
+    use timing::*;
+    let lufs = num(TARGET_LUFS[0], TARGET_LUFS[1]);
+    vec![
+        (
+            "fade_seconds",
+            cross(
+                dflt(num(0., MAX_SECONDS), DEFAULT_FADE),
+                "at most seconds; the default 1 s shortens to fit",
+            ),
+        ),
+        (
+            "target_lufs",
+            if deliver {
+                cross(
+                    lufs,
+                    "refused, never clipped, when the gain to reach it would pass the ceiling",
+                )
+            } else {
+                lufs
+            },
+        ),
+        ("ceiling_dbfs", {
+            let v = doc(
+                num(CEILING_DBFS[0], CEILING_DBFS[1]),
+                "default -1 when target_lufs is given",
+            );
+            if deliver {
+                cross(
+                    v,
+                    "refused, never clipped, when the gain to reach target_lufs would pass it",
+                )
+            } else {
+                v
+            }
+        }),
+    ]
+}
+
+struct Input {
+    name: &'static str,
+    usage: &'static str,
+    root: Value,
+}
+
+fn inputs() -> Vec<Input> {
+    let mut all = raw_inputs();
+    for input in &mut all {
+        describe_fields(&mut input.root, input.name);
+    }
+    all
+}
+
+fn raw_inputs() -> Vec<Input> {
+    use timing::*;
+    let mut fit = timing_props();
+    fit.extend([
+        (
+            "bpm_min",
+            cross(
+                dflt(num(BPM_SEARCH[0], BPM_SEARCH[1]), DEFAULT_BPM_SEARCH[0]),
+                "at most bpm_max",
+            ),
+        ),
+        (
+            "bpm_max",
+            cross(
+                dflt(num(BPM_SEARCH[0], BPM_SEARCH[1]), DEFAULT_BPM_SEARCH[1]),
+                "at least bpm_min",
+            ),
+        ),
+        (
+            "bpm_step",
+            dflt(json!({"type": "number", "enum": BPM_STEPS}), 1),
+        ),
+        ("count", dflt(int(1, MAX_COUNT as u64), DEFAULT_COUNT)),
+    ]);
+    let mut fit_file = timing_props();
+    fit_file.extend(finish_props(false));
+    let mut deliver = timing_props();
+    deliver.extend(finish_props(true));
+    let tag = |text: &str| cross(list(string(), 0, None), text);
+    let window = [
+        ("start", cross(num(0., model::MAX_BEATS), "below end")),
+        (
+            "end",
+            cross(
+                with(above(0.), "maximum", model::MAX_BEATS),
+                "above start, at most the score's beats",
+            ),
+        ),
+    ];
+    vec![
+        Input {
+            name: "project",
+            usage: "a project FILE: what inspect prints and new, edit and import write",
+            root: rf("project"),
+        },
+        Input {
+            name: "new",
+            usage: "new FILE JSON",
+            root: doc(
+                object(
+                    vec![
+                        (
+                            "title",
+                            cross(
+                                json!({"type": "string", "minLength": 1, "maxLength": model::TITLE_BYTES}),
+                                "at most 256 UTF-8 bytes; not only whitespace; no control characters",
+                            ),
+                        ),
+                        (
+                            "bpm",
+                            cross(
+                                num(model::BPM[0], model::BPM[1]),
+                                "the length is at most 2 × bpm beats",
+                            ),
+                        ),
+                        ("beats", cross(beats(), "exactly one of beats or bars")),
+                        (
+                            "bars",
+                            cross(
+                                int(1, (2. * model::BPM[1]) as u64),
+                                "exactly one of beats or bars; bars × beats_per_bar at most 2 × bpm",
+                            ),
+                        ),
+                        (
+                            "beats_per_bar",
+                            cross(
+                                dflt(
+                                    int(1, u64::from(new::MAX_BEATS_PER_BAR)),
+                                    new::DEFAULT_BEATS_PER_BAR,
+                                ),
+                                "only with bars",
+                            ),
+                        ),
+                        ("seed", dflt(int(0, u64::MAX), new::DEFAULT_SEED)),
+                        (
+                            "layers",
+                            cross(
+                                list(rf("layer_spec"), 1, Some(model::MAX_LAYERS)),
+                                "unique ids",
+                            ),
+                        ),
+                    ],
+                    &["title", "bpm", "layers"],
+                ),
+                "A new project with no notes. The length is beats (fit JSON's score_beats) or bars × beats_per_bar.",
+            ),
+        },
+        Input {
+            name: "edit",
+            usage: "edit FILE JSON [--if-match HASH] and diff FILE JSON: one op or an array of ops",
+            root: json!({"oneOf": [rf("edit_op"), list(rf("edit_op"), 1, Some(edit::MAX_EDITS))]}),
+        },
+        Input {
+            name: "recipes",
+            usage: "recipes [JSON]",
+            root: object(
+                vec![
+                    (
+                        "id",
+                        cross(
+                            strings(&recipes::ids()),
+                            "the other fields must suit the chosen recipe",
+                        ),
+                    ),
+                    (
+                        "kind",
+                        doc(
+                            string(),
+                            "a filter; recipe kinds are instrument, fx, gesture, groove, motif, level",
+                        ),
+                    ),
+                    ("role", doc(string(), "a filter")),
+                    ("character", doc(string(), "a filter")),
+                    ("tags", tag("a filter: every tag must match")),
+                    (
+                        "match_values",
+                        json!({"type": "object", "additionalProperties": {"type": "number"}}),
+                    ),
+                    ("layer", id("only with id")),
+                    (
+                        "start",
+                        cross(
+                            num(0., recipes::MAX_BEATS),
+                            "only with id, timed recipes only; below end",
+                        ),
+                    ),
+                    (
+                        "end",
+                        cross(
+                            with(above(0.), "maximum", recipes::MAX_BEATS),
+                            "only with id, timed recipes only; above start",
+                        ),
+                    ),
+                    (
+                        "values",
+                        cross(
+                            json!({"type": "object", "additionalProperties": {"type": "number"}}),
+                            "only with id; the names, and their ranges, are each recipe's own (its values in the recipes output)",
+                        ),
+                    ),
+                    (
+                        "bpm",
+                        cross(num(model::BPM[0], model::BPM[1]), "gain_ranges only"),
+                    ),
+                    (
+                        "ranges",
+                        cross(
+                            list(
+                                object(
+                                    vec![
+                                        (
+                                            "start",
+                                            cross(num(0., model::MAX_SCORE_SECONDS), "below end"),
+                                        ),
+                                        (
+                                            "end",
+                                            cross(
+                                                with(
+                                                    above(0.),
+                                                    "maximum",
+                                                    model::MAX_SCORE_SECONDS,
+                                                ),
+                                                "above start; with its fade, within the score",
+                                            ),
+                                        ),
+                                    ],
+                                    &["start", "end"],
+                                ),
+                                1,
+                                Some(recipes::MAX_RANGES),
+                            ),
+                            "gain_ranges only; in order and apart with their fades",
+                        ),
+                    ),
+                    (
+                        "points",
+                        cross(
+                            list(native_point(0., 2.), 1, Some(control::MAX_CURVE)),
+                            "gain_ranges only: the layer's existing gain lane",
+                        ),
+                    ),
+                ],
+                &[],
+            ),
+        },
+        Input {
+            name: "suggest",
+            usage: "suggest FILE JSON",
+            root: object(
+                vec![
+                    ("layer", id("an existing layer")),
+                    ("from", cross(num(0., model::MAX_BEATS), "below at")),
+                    (
+                        "at",
+                        cross(
+                            with(above(0.), "maximum", model::MAX_BEATS),
+                            "above from, below the score's beats",
+                        ),
+                    ),
+                    (
+                        "range",
+                        cross(
+                            list(int(0, 127), 2, Some(2)),
+                            "[low, high], low <= high, at most 36 apart",
+                        ),
+                    ),
+                ],
+                &["layer", "from", "at", "range"],
+            ),
+        },
+        Input {
+            name: "preview",
+            usage: "preview FILE OUT.wav JSON",
+            root: object(
+                vec![
+                    (
+                        "layer",
+                        id("an existing, unmuted poly, round or velvet layer"),
+                    ),
+                    window[0].clone(),
+                    window[1].clone(),
+                    (
+                        "loops",
+                        cross(
+                            dflt(int(1, 8), 2),
+                            "window 0.1..16 s, at most 32 s with loops",
+                        ),
+                    ),
+                    (
+                        "block_frames",
+                        dflt(
+                            json!({"type": "integer", "enum": [64, 128, 256, 512, 1024]}),
+                            256,
+                        ),
+                    ),
+                    (
+                        "join_ms",
+                        dflt(
+                            json!({"oneOf": [{"type": "number", "const": 0}, num(1., 50.)]}),
+                            5,
+                        ),
+                    ),
+                    ("paced", dflt(boolean(), false)),
+                    ("live", cross(dflt(boolean(), false), "only with paced")),
+                    (
+                        "edits",
+                        cross(
+                            list(
+                                json!({"oneOf": [
+                                    object(vec![("frame", cross(int(0, PREVIEW_FRAMES - 1), "inside the capture")), ("param", json!({"const": "gain"})), ("value", num(0., 2.))], &["frame", "param", "value"]),
+                                    object(vec![("frame", cross(int(0, PREVIEW_FRAMES - 1), "inside the capture")), ("param", json!({"const": "tone_offset"})), ("value", num(-1., 1.))], &["frame", "param", "value"]),
+                                ]}),
+                                0,
+                                Some(128),
+                            ),
+                            "in frame order",
+                        ),
+                    ),
+                ],
+                &["layer", "start", "end"],
+            ),
+        },
+        Input {
+            name: "audition",
+            usage: "audition FILE OUT.wav JSON: a range, optionally soloed or muted; with compare, A, a gap, then B",
+            root: object(
+                vec![
+                    (
+                        "start",
+                        cross(
+                            dflt(num(0., model::MAX_BEATS), 0),
+                            "below end, at most the score's beats",
+                        ),
+                    ),
+                    (
+                        "end",
+                        cross(
+                            with(above(0.), "maximum", model::MAX_BEATS),
+                            "above start, at most the score's beats; omit for the end of the print",
+                        ),
+                    ),
+                    (
+                        "solo",
+                        tag("layer ids of the score, each once, not in mute"),
+                    ),
+                    (
+                        "mute",
+                        tag("layer ids of the score, each once, not in solo"),
+                    ),
+                    (
+                        "compare",
+                        cross(
+                            list(string(), 2, Some(2)),
+                            "two different versions: take names or @current",
+                        ),
+                    ),
+                    ("match", cross(dflt(boolean(), true), "only with compare")),
+                    (
+                        "gap_seconds",
+                        cross(dflt(num(0., 5.), 0.5), "only with compare"),
+                    ),
+                ],
+                &[],
+            ),
+        },
+        Input {
+            name: "fit",
+            usage: "fit JSON: propose tempos for a length and markers",
+            root: object(fit, &["seconds"]),
+        },
+        Input {
+            name: "fit_file",
+            usage: "fit FILE JSON: check a score against a length, markers and loudness",
+            root: object(fit_file, &["seconds"]),
+        },
+        Input {
+            name: "deliver",
+            usage: "deliver FILE OUT.wav JSON: write the finished file; markers are checked and reported, never enforced",
+            root: object(deliver, &["seconds"]),
+        },
+        Input {
+            name: "cues",
+            usage: "cues FILE [JSON]",
+            root: object(
+                vec![("beats_per_bar", int(1, MAX_BEATS_PER_BAR as u64))],
+                &["beats_per_bar"],
+            ),
+        },
+        Input {
+            name: "take_mix",
+            usage: "take FILE mix JSON [--if-match HASH]",
+            root: object(
+                vec![
+                    (
+                        "base",
+                        cross(dflt(string(), "@current"), "a take of FILE or @current"),
+                    ),
+                    (
+                        "layers",
+                        cross(
+                            json!({"type": "object", "additionalProperties": {"type": "string"}, "minProperties": 1, "maxProperties": model::MAX_LAYERS}),
+                            "layer ids of the base to take names (or @current) of the same tempo, length and seed",
+                        ),
+                    ),
+                ],
+                &["layers"],
+            ),
+        },
+    ]
+}
+
+/// The `$ref` names a schema uses, transitively.
+fn closure(root: &Value, defs: &Map<String, Value>) -> Map<String, Value> {
+    fn refs(v: &Value, out: &mut Vec<String>) {
+        match v {
+            Value::Object(m) => {
+                if let Some(Value::String(r)) = m.get("$ref") {
+                    out.push(r.trim_start_matches("#/$defs/").to_string());
+                }
+                m.values().for_each(|v| refs(v, out));
+            }
+            Value::Array(a) => a.iter().for_each(|v| refs(v, out)),
+            _ => {}
+        }
+    }
+    let mut used = Map::new();
+    let mut todo = vec![];
+    refs(root, &mut todo);
+    while let Some(name) = todo.pop() {
+        if used.contains_key(&name) {
+            continue;
+        }
+        let def = defs[&name].clone();
+        refs(&def, &mut todo);
+        used.insert(name, def);
+    }
+    used
+}
+
+/// One input's complete, self-contained JSON Schema document.
+fn document(input: &Input, defs: &Map<String, Value>) -> Value {
+    // The project's root is its definition, so other inputs can refer to it.
+    let body = match input.root.get("$ref").and_then(Value::as_str) {
+        Some(r) => defs[r.trim_start_matches("#/$defs/")].clone(),
+        None => input.root.clone(),
+    };
+    let mut out = json!({"$schema": DIALECT, "title": input.name});
+    for (k, v) in body.as_object().unwrap() {
+        out[k] = v.clone();
+    }
+    let used = closure(&out, defs);
+    if !used.is_empty() {
+        out["$defs"] = Value::Object(used);
+    }
+    if let Some(examples) = examples::all().get(input.name) {
+        out["examples"] = examples.clone();
+    }
+    out
+}
+
+fn entry(input: &Input, defs: &Map<String, Value>) -> Value {
+    let mut v = json!({"usage": input.usage, "schema": document(input, defs)});
+    if input.name == "new" {
+        v["defaults"] = new::defaults();
+    }
+    v
+}
+
+fn limits_report() -> Value {
+    json!({
+        "format_version": 1,
+        "layers": model::MAX_LAYERS,
+        "notes": model::MAX_NOTES,
+        "automation_points": model::MAX_AUTOMATION,
+        "native_points": control::MAX_POINTS,
+        "points_per_curve": control::MAX_CURVE,
+        "held_seconds": model::MAX_HELD_SECONDS,
+        "score_seconds": model::MAX_SCORE_SECONDS,
+        "ppq": model::PPQ,
+        "project_bytes": crate::store::PROJECT_LIMIT,
+        "edit_bytes": edit::MAX_INPUT,
+        "edits_per_batch": edit::MAX_EDITS,
+        "sections": memory::SECTIONS,
+        "motifs": memory::MOTIFS,
+        "locks": memory::LOCKS,
+        "motif_notes": memory::MOTIF_NOTES,
+        "motif_notes_total": memory::TOTAL_NOTES,
+        // new, recipes, fit, deliver and cues from their constants; suggest,
+        // preview, audition and take mix live in private modules, whose tests
+        // compare these numbers with their constants.
+        "request_bytes": {"new": new::MAX_REQUEST, "recipes": recipes::MAX_QUERY,
+                          "recipes_with_points": recipes::MAX_QUERY_WITH_POINTS, "suggest": 4096,
+                          "preview": 65536, "audition": 65536, "fit": timing::MAX_REQUEST,
+                          "deliver": timing::MAX_REQUEST, "cues": timing::MAX_CUES_REQUEST,
+                          "take_mix": 65536},
+    })
+}
+
+/// `schema` and `schema NAME`.
+pub(crate) fn command(name: Option<&str>) -> Result<Value, String> {
+    let defs = defs();
+    let all = inputs();
+    let names: Vec<&str> = all.iter().map(|i| i.name).collect();
+    match name {
+        None => {
+            let mut map = Map::new();
+            for input in &all {
+                map.insert(input.name.into(), entry(input, &defs));
+            }
+            Ok(json!({
+                "ok": true, "command": "schema", "version": env!("CARGO_PKG_VERSION"),
+                "dialect": DIALECT, "keywords": KEYWORDS, "names": names,
+                "format_version": 1, "limits": limits_report(), "notes": NOTES,
+                "inputs": map,
+            }))
+        }
+        Some(name) => {
+            let input = all.iter().find(|i| i.name == name).ok_or_else(|| {
+                format!(
+                    "unknown schema name: {}; the names are {}",
+                    model::clip(name),
+                    names.join(", ")
+                )
+            })?;
+            let mut out = json!({
+                "ok": true, "command": "schema", "version": env!("CARGO_PKG_VERSION"),
+                "name": name, "dialect": DIALECT, "keywords": KEYWORDS, "notes": NOTES,
+            });
+            for (k, v) in entry(input, &defs).as_object().unwrap() {
+                out[k] = v.clone();
+            }
+            Ok(out)
+        }
+    }
+}
+
+/// The schema document of one input, for `explain` and tests.
+pub(crate) fn of(name: &str) -> Option<Value> {
+    let defs = defs();
+    inputs()
+        .iter()
+        .find(|i| i.name == name)
+        .map(|i| document(i, &defs))
+}
+
+pub(super) fn dedup(mut values: Vec<Value>) -> Vec<Value> {
+    let mut seen = vec![];
+    values.retain(|v| {
+        let new = !seen.contains(v);
+        seen.push(v.clone());
+        new
+    });
+    values
+}
+
+/// JSON equality, comparing numbers by value (0 equals 0.0).
+pub(super) fn same(a: &Value, b: &Value) -> bool {
+    match (a.as_f64(), b.as_f64()) {
+        (Some(x), Some(y)) => x == y,
+        _ => a == b,
+    }
+}
+
+/// One line per field: unit and musical meaning. `context.field` (a
+/// definition, an input or an edit op) wins over `field`.
+const MEANINGS: &[(&str, &str)] = &[
+    // The project and its layers.
+    ("title", "The piece's name, written into the MIDI export."),
+    (
+        "bpm",
+        "Tempo in beats (quarter notes) per minute; one tempo for the whole piece.",
+    ),
+    (
+        "beats",
+        "The score's length in beats (quarter notes), before the 4 s release tail every render adds.",
+    ),
+    (
+        "project.seed",
+        "Seeds every random detail of the sound (drift, noise, variation): the same seed always renders the same audio.",
+    ),
+    (
+        "new.seed",
+        "Seeds every random detail of the sound (drift, noise, variation): the same seed always renders the same audio.",
+    ),
+    (
+        "layers",
+        "The parts of the piece, each one instrument voice with its own notes and mix settings; rendered as one stem each.",
+    ),
+    (
+        "memory",
+        "Notes about the score that make no sound: named sections, captured motifs, locks and preferences.",
+    ),
+    (
+        "id",
+        "An id: a lowercase letter, then up to 31 lowercase letters, digits or _.",
+    ),
+    (
+        "voice",
+        "The instrument: kick, bass, hat, snare, pad, lead and pluck are the original voices; poly, round and velvet are analog-style synths (patch in synth); thump, rim and tick are modelled drums (patch in drum).",
+    ),
+    (
+        "gain",
+        "Linear level of the layer's stem: 1 leaves the voice at its own level, 0.5 is about -6 dB, 2 about +6 dB.",
+    ),
+    (
+        "pan",
+        "Stereo position: -1 hard left, 0 centre, 1 hard right.",
+    ),
+    (
+        "width",
+        "Stereo width of the layer: 1 as the voice makes it, 0 mono, up to 1.6 wider.",
+    ),
+    (
+        "bass_mono_hz",
+        "Below about this frequency the layer's stereo difference is gradually removed, keeping lows centred; 0 turns it off.",
+    ),
+    (
+        "tone",
+        "Base brightness of the layer: 0 dark, 1 bright; CC1, lanes and the LFO move around it.",
+    ),
+    (
+        "space",
+        "How much of the layer goes into its built-in room (reverb), 0 dry to 1; poly also adds chorus with it.",
+    ),
+    (
+        "layer.mute",
+        "Silences the layer in the audio; its notes stay in the score and the MIDI export.",
+    ),
+    (
+        "synth",
+        "The patch of a poly, round or velvet layer; omit it for the voice's defaults.",
+    ),
+    (
+        "drum",
+        "The patch of a thump, rim or tick layer; omit it for the voice's defaults.",
+    ),
+    (
+        "layer.performance",
+        "How the voice plays: legato lines, glide, amp and filter contours, drift (see phyzome params); omit for defaults.",
+    ),
+    (
+        "lanes",
+        "Curves over time, one per parameter (cutoff, sends, EQ, gain and more), each overriding that parameter's static value.",
+    ),
+    (
+        "gestures",
+        "Named shapes over time (0..1) that move one or more parameters together between their from and to values.",
+    ),
+    (
+        "notes",
+        "The notes the layer plays, in any order; an index counts from 0 in this list.",
+    ),
+    (
+        "automation",
+        "The layer's CC1 (mod wheel) curve, 0..1, interpolated linearly; empty means a constant 0.5. It moves brightness over time, and on some voices more (phyzome guide motion).",
+    ),
+    // Notes and curves.
+    (
+        "note.beat",
+        "Start, in beats (quarter notes) from the start of the score; fractions allowed (0.5 is an eighth note).",
+    ),
+    (
+        "note.len",
+        "Length in beats: 1 is a quarter note, 0.25 a sixteenth.",
+    ),
+    (
+        "note.key",
+        "MIDI note number: 60 is middle C, 69 is A 440 Hz, 12 per octave.",
+    ),
+    (
+        "note.vel",
+        "Velocity, 1 (softest) to 127 (hardest): mainly loudness; on some voices also a little brightness.",
+    ),
+    (
+        "cc1_point.beat",
+        "Position in beats from the start of the score.",
+    ),
+    (
+        "cc1_point.value",
+        "The CC1 (mod wheel) value at this beat, 0..1.",
+    ),
+    (
+        "native_point.beat",
+        "Position in beats from the start of the score.",
+    ),
+    (
+        "points.value",
+        "The value at this point, in its parameter's unit and range (0..1 along a gesture).",
+    ),
+    (
+        "native_point.value",
+        "The value at this point, in the unit of its parameter (or 0..1 along a gesture).",
+    ),
+    (
+        "curve",
+        "How the value moves from this point to the next: linear, hold (step), smooth (ease), exponential, log or bezier (with c1, c2).",
+    ),
+    ("c1", "Bezier control: the first handle's height, 0..1."),
+    ("c2", "Bezier control: the second handle's height, 0..1."),
+    (
+        "lane.param",
+        "The parameter this lane writes (units and voices in phyzome params).",
+    ),
+    (
+        "lane.points",
+        "The curve: points in increasing beats; the value holds before the first and after the last.",
+    ),
+    (
+        "gesture.points",
+        "The shape over time, 0..1: 0 is each link's from value, 1 its to value.",
+    ),
+    (
+        "links",
+        "The parameters the gesture moves, each from one value to another.",
+    ),
+    ("link.param", "The parameter this link moves."),
+    ("from", "The parameter's value where the gesture is at 0."),
+    ("to", "The parameter's value where the gesture is at 1."),
+    // Patches.
+    (
+        "lfo_hz",
+        "LFO rate in cycles per second, independent of the tempo (0.08 is one cycle per 12.5 s).",
+    ),
+    (
+        "lfo_depth",
+        "LFO amount: 0 off; 1 sweeps the filter about ±1.65 octaves or the pitch about ±45 cents.",
+    ),
+    (
+        "lfo_target",
+        "What the LFO moves: the filter (brightness) or the pitch (vibrato).",
+    ),
+    ("lfo_wave", "The LFO's shape: sine (smooth) or triangle."),
+    (
+        "detune_cents",
+        "Pitch spread between the oscillators, in cents: more is wider and more chorused.",
+    ),
+    ("drive", "Saturation, 0 clean to 1 driven."),
+    (
+        "attack_ms",
+        "Time for a note to rise to full level, in milliseconds.",
+    ),
+    (
+        "release_ms",
+        "Time for a note to fade after it ends, in milliseconds.",
+    ),
+    (
+        "thickness",
+        "Velvet only: detuned oscillator pairs and the lower octave underneath, 0..1.",
+    ),
+    (
+        "pwm",
+        "Velvet only: pulse-width movement, 0 still to 1 moving.",
+    ),
+    (
+        "noise",
+        "Hiss around the pitched hit; 0 turns the noise off.",
+    ),
+    (
+        "strike",
+        "Upper modes of the attack: more is a harder, brighter hit.",
+    ),
+    (
+        "damping",
+        "Higher shortens the ring and darkens the upper partials and noise.",
+    ),
+    (
+        "drum.decay_ms",
+        "How long the hit rings at most, in milliseconds; a shorter note can cut it.",
+    ),
+    (
+        "tune_semitones",
+        "Tuning relative to the note played, in semitones.",
+    ),
+    ("body", "Weight of the lower modes beneath the attack."),
+    // Performance.
+    (
+        "stable",
+        "Drops the note's start time from its small variations (seeded by key, not by time). The synths' LFO still follows the clock, so identical strikes there also need lfo_depth 0.",
+    ),
+    (
+        "legato",
+        "Mono legato: touching or overlapping notes join into one connected line.",
+    ),
+    (
+        "glide_ms",
+        "With legato, the time to slide in pitch from one note to the next, in milliseconds; 0 steps.",
+    ),
+    (
+        "performance.decay_ms",
+        "Amp decay after the attack, in milliseconds, down to sustain.",
+    ),
+    (
+        "sustain",
+        "Amp level held while the note lasts, 0..1 of full.",
+    ),
+    (
+        "filter_attack_ms",
+        "Filter contour: rise time in milliseconds.",
+    ),
+    (
+        "filter_decay_ms",
+        "Filter contour: decay time in milliseconds, down to filter_sustain.",
+    ),
+    (
+        "filter_sustain",
+        "Filter contour: level held while the note lasts, 0..1.",
+    ),
+    (
+        "filter_release_ms",
+        "Filter contour: release time after the note ends, in milliseconds.",
+    ),
+    (
+        "filter_octaves",
+        "How far the filter contour moves the cutoff, in octaves (negative closes it).",
+    ),
+    (
+        "drift",
+        "Scales the slow pitch wander of the oscillators: 0 steady, 1 the voice's own.",
+    ),
+    (
+        "scoop",
+        "Scales the small pitch bend into each note: 0 none, 1 the voice's own.",
+    ),
+    (
+        "stack",
+        "Poly and velvet: scales the side voices and velvet's lower octave; 0 is the centre voice alone.",
+    ),
+    // Memory.
+    (
+        "sections",
+        "Named spans of the score (intro, verse...), for cues, locks and the reader; they make no sound.",
+    ),
+    ("section.start", "Start, in beats."),
+    ("section.end", "End, in beats (exclusive)."),
+    (
+        "motifs",
+        "Phrases captured from a layer, to replay elsewhere.",
+    ),
+    (
+        "motif.beats",
+        "The phrase's length in beats, including any final rest.",
+    ),
+    (
+        "motif.notes",
+        "The phrase's notes, beats counted from the phrase's start.",
+    ),
+    (
+        "locks",
+        "Guards against edits: each refuses changes to what it protects until unlocked.",
+    ),
+    (
+        "lock.kind",
+        "layer: the whole layer; notes: its notes and gaps; harmony: pitches, gates, voice and legato; time: everything in a window.",
+    ),
+    (
+        "lock.layer",
+        "The protected layer; only time locks may omit it (then every layer).",
+    ),
+    ("lock.start", "Start of the protected window, in beats."),
+    (
+        "lock.end",
+        "End of the protected window, in beats (exclusive).",
+    ),
+    (
+        "preferences",
+        "The person's stated references and tags; notes only, they change nothing.",
+    ),
+    ("references", "Titles of pieces the person points to."),
+    ("prefer", "Tags the person likes."),
+    ("avoid", "Tags the person dislikes."),
+    // new.
+    ("bars", "The length in bars; beats = bars × beats_per_bar."),
+    (
+        "new.beats_per_bar",
+        "Beats per bar when the length is given in bars.",
+    ),
+    (
+        "new.layers",
+        "The starting layers: an id and a voice each; no notes are written.",
+    ),
+    // Edit ops.
+    ("op", "The operation."),
+    ("layer", "The id of an existing layer."),
+    (
+        "set.param",
+        "The setting to change; each param has its own value type and range.",
+    ),
+    ("set.value", "The new value of the setting."),
+    ("insert.note", "The note to append to the layer's notes."),
+    ("modify.note", "The note that replaces the one at index."),
+    (
+        "index",
+        "A note's place in the layer's notes, counting from 0, after any earlier ops in the batch.",
+    ),
+    (
+        "automation.points",
+        "The layer's new CC1 curve, replacing the old one; [] resets it to a constant 0.5.",
+    ),
+    (
+        "lane.lane",
+        "The lane to add, or to replace the layer's lane for the same param.",
+    ),
+    ("remove_lane.param", "The param whose lane is removed."),
+    (
+        "gesture.gesture",
+        "The gesture to add, or to replace the one with the same id.",
+    ),
+    ("remove_gesture.id", "The id of the gesture to remove."),
+    (
+        "performance.performance",
+        "The layer's whole performance setting; omitted fields return to their defaults.",
+    ),
+    (
+        "velocity.start",
+        "Window start, in beats: notes starting at or after it change.",
+    ),
+    ("velocity.end", "Window end, in beats (exclusive)."),
+    (
+        "delta",
+        "Added to the velocity of every note starting in the window.",
+    ),
+    (
+        "tempo.bpm",
+        "The new tempo; note positions stay in beats, so the piece plays faster or slower.",
+    ),
+    ("length.beats", "The new length of the score in beats."),
+    (
+        "section.section",
+        "The section to add, or to replace the one with the same id.",
+    ),
+    ("remove_section.id", "The id of the section to remove."),
+    ("capture.id", "A new motif id."),
+    (
+        "capture.start",
+        "Phrase start, in beats; no note may cross it.",
+    ),
+    (
+        "capture.end",
+        "Phrase end, in beats (exclusive); no note may cross it.",
+    ),
+    ("replay.id", "The motif to replay."),
+    ("replay.start", "Where the phrase starts, in beats."),
+    (
+        "transpose",
+        "Semitones to move every replayed note (12 is an octave).",
+    ),
+    (
+        "velocity_delta",
+        "Added to the velocity of every replayed note.",
+    ),
+    (
+        "replay.omit",
+        "Indexes (from 0) of motif notes to leave out.",
+    ),
+    (
+        "replace",
+        "Replace notes already in the span (whole span, rests included); otherwise an occupied span is refused.",
+    ),
+    ("remove_motif.id", "The id of the motif to remove."),
+    ("lock.lock", "The lock to add."),
+    ("unlock.id", "The id of the lock to remove."),
+    (
+        "preferences.preferences",
+        "The whole preferences object, replacing the old one.",
+    ),
+    (
+        "pattern.pattern",
+        "The pattern to print as notes into a layer.",
+    ),
+    ("add_layer.id", "The new layer's id."),
+    (
+        "remove_layer.layer",
+        "The layer to remove, with its notes and settings.",
+    ),
+    // Patterns.
+    ("pattern.layer", "The layer that receives the notes."),
+    ("pattern.start", "Start, in beats, on the 1/480-beat grid."),
+    ("pattern.end", "End, in beats (exclusive), on the grid."),
+    (
+        "step",
+        "Spacing of the slots in beats: 1 quarter notes, 0.5 eighths, 0.25 sixteenths.",
+    ),
+    ("pattern.key", "One MIDI note to repeat (60 is middle C)."),
+    (
+        "chord",
+        "MIDI notes to play in turn (an arpeggio), in the order given.",
+    ),
+    (
+        "held",
+        "Follow the notes held by another layer at each slot (an arpeggio over its chords).",
+    ),
+    (
+        "order",
+        "The order of pitches: played, up, down, up_down, down_up, or a list of indexes.",
+    ),
+    ("octave", "Octaves to shift every pitch, -3..3."),
+    (
+        "octaves",
+        "How many octaves the pitches span, copying them upwards.",
+    ),
+    (
+        "pattern.range",
+        "Lowest and highest MIDI note kept, [low, high]; pitches outside are left out.",
+    ),
+    (
+        "phase",
+        "reset: the order starts at start; continue: it runs as if it had started at beat 0.",
+    ),
+    (
+        "rhythm",
+        "One character per slot, repeating: x a hit, X an accented hit, . a rest.",
+    ),
+    (
+        "euclid",
+        "[hits, steps]: spread hits as evenly as possible over steps slots, masking the rhythm.",
+    ),
+    (
+        "rotate",
+        "Slots to shift the rhythm and euclid masks ahead.",
+    ),
+    (
+        "gate",
+        "Note length as a fraction of the step, above 0 to 1 (1 joins notes on a legato layer).",
+    ),
+    ("pattern.vel", "Velocity of x hits, 1..127."),
+    ("accent", "Velocity of X hits, above vel + vary."),
+    (
+        "pattern.omit",
+        "Probability of skipping each x hit, 0..1 (the pitch order still advances).",
+    ),
+    ("vary", "Random ± velocity on x hits."),
+    (
+        "pattern.seed",
+        "Seeds omit and vary; default: the project's seed.",
+    ),
+    // Recipes.
+    (
+        "recipes.id",
+        "Select one recipe, to adapt its values and get its ops.",
+    ),
+    ("recipes.kind", "Filter by kind."),
+    (
+        "role",
+        "Filter by musical role (bed, answer, anchor, space...).",
+    ),
+    ("character", "Filter by character (warm, dark, sparse...)."),
+    ("tags", "Filter: every tag must match."),
+    ("match_values", "Filter by the recipe's default values."),
+    ("recipes.layer", "The layer the ops will write to."),
+    ("recipes.start", "Where a timed recipe starts, in beats."),
+    ("recipes.end", "Where a timed recipe ends, in beats."),
+    (
+        "values",
+        "Override the recipe's numeric values by name (see each recipe's values).",
+    ),
+    (
+        "recipes.bpm",
+        "gain_ranges: the score's tempo, to turn seconds into beats.",
+    ),
+    (
+        "ranges",
+        "gain_ranges: the time ranges to lower, in seconds.",
+    ),
+    (
+        "ranges.start",
+        "Start, in seconds from the start of the piece.",
+    ),
+    ("ranges.end", "End, in seconds."),
+    (
+        "recipes.points",
+        "gain_ranges: the layer's existing gain lane, to merge the dips into.",
+    ),
+    // Requests.
+    ("suggest.from", "The earlier chord's beat."),
+    ("suggest.at", "The chord to revoice, by beat."),
+    (
+        "suggest.range",
+        "Lowest and highest MIDI note allowed, [low, high].",
+    ),
+    ("preview.start", "Window start, in beats."),
+    ("preview.end", "Window end, in beats (exclusive)."),
+    ("loops", "How many times the window plays."),
+    ("block_frames", "Processing block size in frames."),
+    (
+        "join_ms",
+        "Fade at each edge of every loop pass, through zero, in milliseconds (not a crossfade); 0 turns the fades off and can click.",
+    ),
+    ("paced", "Run in real time instead of as fast as possible."),
+    (
+        "live",
+        "Read edits from standard input while it runs (needs paced).",
+    ),
+    ("edits", "Changes during the capture, in frame order."),
+    (
+        "frame",
+        "When, in 48 kHz frames from the start of the capture.",
+    ),
+    (
+        "edits.param",
+        "gain: a factor on the layer; tone_offset: added to its tone.",
+    ),
+    ("edits.value", "The new gain factor or tone offset."),
+    ("audition.start", "Start, in beats."),
+    (
+        "audition.end",
+        "End, in beats (exclusive); omit for the end of the print, 4 s tail included.",
+    ),
+    ("solo", "Hear only these layers (the score is unchanged)."),
+    (
+        "audition.mute",
+        "Leave out these layers (the score is unchanged).",
+    ),
+    (
+        "compare",
+        "Two versions to hear one after the other: take names or @current.",
+    ),
+    (
+        "match",
+        "Turn the louder version down to the quieter one's loudness.",
+    ),
+    (
+        "gap_seconds",
+        "Silence between the two versions, in seconds.",
+    ),
+    ("seconds", "The target length of the file, in seconds."),
+    ("markers", "Moments that must land, in seconds."),
+    ("marker.id", "A name for the moment."),
+    ("at", "When, in seconds from the start."),
+    (
+        "land",
+        "What the moment must land on: a grid line of the tempo, or the start of a note.",
+    ),
+    (
+        "tolerance_ms",
+        "How far a moment may be from its landing, in milliseconds.",
+    ),
+    (
+        "subdivision",
+        "Grid lines per beat: 1 beats, 2 eighths, 3 triplets, 4 sixteenths.",
+    ),
+    ("beats_per_bar", "Beats per bar, for bars in the report."),
+    ("bpm_min", "Slowest tempo to try."),
+    ("bpm_max", "Fastest tempo to try."),
+    ("bpm_step", "Tempo step to search in."),
+    ("count", "How many candidates to return."),
+    (
+        "fade_seconds",
+        "Fade-out at the end of the file, in seconds; 0 cuts.",
+    ),
+    (
+        "target_lufs",
+        "Loudness to reach by one gain, in LUFS (integrated).",
+    ),
+    ("ceiling_dbfs", "Highest sample peak allowed, in dBFS."),
+    (
+        "cues.beats_per_bar",
+        "Beats per bar, for bar numbers in the cue sheet.",
+    ),
+    (
+        "base",
+        "The version to start from: a take name or @current.",
+    ),
+    (
+        "take_mix.layers",
+        "For each layer id, the take (or @current) to take it from.",
+    ),
+];
+
+/// The integer rule, on every integer field.
+const INTEGER: &str = "Write an integer literal (1, not 1.0): PHYZOME refuses 1.0 here although JSON Schema accepts it.";
+
+fn meaning(context: &str, field: &str) -> Option<&'static str> {
+    let key = format!("{context}.{field}");
+    MEANINGS
+        .iter()
+        .find(|(k, _)| *k == key)
+        .or_else(|| MEANINGS.iter().find(|(k, _)| *k == field))
+        .map(|(_, m)| *m)
+}
+
+/// Give every property its meaning, unless it already has a description,
+/// and every integer the integer rule.
+fn describe_fields(schema: &mut Value, context: &str) {
+    let Value::Object(map) = schema else { return };
+    if map.get("type").and_then(Value::as_str) == Some("integer") {
+        let text = match map.get("description").and_then(Value::as_str) {
+            Some(d) if !d.contains(INTEGER) => format!("{d} {INTEGER}"),
+            Some(d) => d.to_string(),
+            None => INTEGER.to_string(),
+        };
+        map.insert("description".into(), text.into());
+    }
+    // An edit op names its own context.
+    let context = map
+        .get("properties")
+        .and_then(|p| p.get("op"))
+        .and_then(|o| o.get("const"))
+        .and_then(Value::as_str)
+        .unwrap_or(context)
+        .to_string();
+    if let Some(Value::Object(props)) = map.get_mut("properties") {
+        for (name, sub) in props.iter_mut() {
+            if let Some(m) = meaning(&context, name)
+                && let Value::Object(s) = sub
+            {
+                let text = match s.get("description").and_then(Value::as_str) {
+                    Some(d) if !d.starts_with(m) => format!("{m} {d}"),
+                    Some(d) => d.to_string(),
+                    None => m.to_string(),
+                };
+                s.insert("description".into(), text.into());
+            }
+            // An inline object's fields read in the property's context.
+            describe_fields(sub, name);
+        }
+    }
+    for key in ["items", "additionalProperties"] {
+        if let Some(sub) = map.get_mut(key) {
+            describe_fields(sub, &context);
+        }
+    }
+    for key in ["oneOf", "allOf"] {
+        if let Some(Value::Array(subs)) = map.get_mut(key) {
+            for sub in subs {
+                describe_fields(sub, &context);
+            }
+        }
+    }
+}
+
+/// Test helpers: compare the schema with what serde itself accepts.
+#[cfg(test)]
+pub(crate) mod check {
+    use serde::de::DeserializeOwned;
+    use serde_json::{Value, json};
+
+    /// The names serde lists after "expected" in `error`.
+    pub(crate) fn listed(error: &str) -> Vec<String> {
+        let tail = error.split_once("expected").map_or("", |(_, t)| t);
+        let tail = tail.split(" at line").next().unwrap_or(tail);
+        let mut names: Vec<String> = tail
+            .split('`')
+            .skip(1)
+            .step_by(2)
+            .map(String::from)
+            .collect();
+        names.sort();
+        names
+    }
+
+    /// The fields serde accepts for `T`: it lists them when it refuses an
+    /// unknown one. `base` carries a tag (`op`) where `T` needs one.
+    pub(crate) fn serde_fields<T: DeserializeOwned>(base: Value) -> Vec<String> {
+        let mut v = base;
+        v["zz_unknown"] = json!(0);
+        let error = match serde_json::from_value::<T>(v) {
+            Ok(_) => panic!("an unknown field was accepted"),
+            Err(e) => e.to_string(),
+        };
+        assert!(error.contains("unknown field"), "{error}");
+        listed(&error)
+    }
+
+    /// The properties the schema of `name` allows at `pointer`, through
+    /// `$ref` and `allOf`.
+    pub(crate) fn schema_fields(name: &str, pointer: &str) -> Vec<String> {
+        let doc = super::of(name).unwrap();
+        let node = doc
+            .pointer(pointer)
+            .unwrap_or_else(|| panic!("{name}{pointer}"));
+        let mut names = vec![];
+        collect(&doc, node, &mut names);
+        names.sort();
+        names.dedup();
+        names
+    }
+
+    fn collect(doc: &Value, node: &Value, names: &mut Vec<String>) {
+        if let Some(r) = node.get("$ref").and_then(Value::as_str) {
+            let target = &doc["$defs"][r.trim_start_matches("#/$defs/")];
+            collect(doc, target, names);
+        }
+        if let Some(props) = node.get("properties").and_then(Value::as_object) {
+            names.extend(props.keys().cloned());
+        }
+        for sub in node
+            .get("allOf")
+            .and_then(Value::as_array)
+            .into_iter()
+            .flatten()
+        {
+            collect(doc, sub, names);
+        }
+    }
+
+    pub(crate) fn assert_fields<T: DeserializeOwned>(name: &str, pointer: &str, base: Value) {
+        let mut schema = schema_fields(name, pointer);
+        // The tag is the schema's own property, not the struct's.
+        if base.get("op").is_some() {
+            schema.retain(|k| k != "op");
+        }
+        assert_eq!(serde_fields::<T>(base), schema, "{name}{pointer}");
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::check::{assert_fields, listed, schema_fields};
+    use super::*;
+    use crate::{
+        control::{Curve, Gesture, Lane, Link, Performance, Point as NativePoint},
+        memory::{Kind, Lock, Memory, Motif, Preferences, Section},
+        model::{Drum, Layer, Note, Point, Project, Synth, Target, Wave},
+    };
+
+    #[test]
+    fn every_object_lists_exactly_the_fields_serde_accepts() {
+        let none = json!({});
+        assert_fields::<Project>("project", "", none.clone());
+        assert_fields::<Layer>("project", "/$defs/layer", none.clone());
+        assert_fields::<Synth>("project", "/$defs/synth", none.clone());
+        assert_fields::<Drum>("project", "/$defs/drum", none.clone());
+        assert_fields::<Note>("project", "/$defs/note", none.clone());
+        assert_fields::<Point>("project", "/$defs/cc1_point", none.clone());
+        assert_fields::<NativePoint>("project", "/$defs/native_point", none.clone());
+        assert_fields::<Lane>("project", "/$defs/lane/oneOf/0", none.clone());
+        assert_fields::<Gesture>("project", "/$defs/gesture", none.clone());
+        assert_fields::<Link>("project", "/$defs/link/oneOf/0", none.clone());
+        assert_fields::<Performance>("project", "/$defs/performance", none.clone());
+        assert_fields::<Memory>("project", "/$defs/memory", none.clone());
+        assert_fields::<Section>("project", "/$defs/section", none.clone());
+        assert_fields::<Motif>("project", "/$defs/motif", none.clone());
+        assert_fields::<Lock>("project", "/$defs/lock", none.clone());
+        assert_fields::<Preferences>("project", "/$defs/preferences", none.clone());
+        assert_fields::<new::LayerSpec>("new", "/$defs/layer_spec", none.clone());
+        assert_fields::<pattern::Pattern>("edit", "/$defs/pattern", none.clone());
+        assert_fields::<timing::Marker>("fit", "/$defs/marker", none.clone());
+        // One request type serves fit, fit FILE and deliver; each refuses
+        // the fields the others use.
+        let mut timing: Vec<String> = ["fit", "fit_file", "deliver"]
+            .iter()
+            .flat_map(|n| schema_fields(n, ""))
+            .collect();
+        timing.sort();
+        timing.dedup();
+        assert_eq!(check::serde_fields::<timing::Request>(none), timing);
+    }
+
+    #[test]
+    fn every_edit_op_and_its_fields_match_serde() {
+        let doc = of("edit").unwrap();
+        let ops = doc["$defs"]["edit_op"]["oneOf"].as_array().unwrap();
+        let names: Vec<String> = ops
+            .iter()
+            .map(|b| b["properties"]["op"]["const"].as_str().unwrap().to_string())
+            .collect();
+        let error = serde_json::from_value::<edit::Edit>(json!({"op": "zz"}))
+            .err()
+            .unwrap()
+            .to_string();
+        let mut sorted = names.clone();
+        sorted.sort();
+        assert_eq!(listed(&error), sorted);
+        for (i, name) in names.iter().enumerate() {
+            // `set` is one branch per param, each with the same fields.
+            let pointer = if name == "set" {
+                format!("/$defs/edit_op/oneOf/{i}/oneOf/0")
+            } else {
+                format!("/$defs/edit_op/oneOf/{i}")
+            };
+            assert_fields::<edit::Edit>("edit", &pointer, json!({"op": name}));
+        }
+    }
+
+    #[test]
+    fn enums_match_the_types_that_read_them() {
+        let error = |v: Value| {
+            serde_json::from_value::<Curve>(v)
+                .err()
+                .map(|e| e.to_string())
+        };
+        let mut curves: Vec<String> = control::CURVES.iter().map(|c| c.to_string()).collect();
+        curves.sort();
+        assert_eq!(listed(&error(json!("zz")).unwrap()), curves);
+        for (i, c) in control::CURVES.iter().enumerate() {
+            let curve: Curve = serde_json::from_value(json!(c)).unwrap();
+            assert_eq!(curve as usize, i, "CURVES is in the enum's order");
+        }
+        let lands = serde_json::from_value::<timing::Land>(json!("zz"))
+            .err()
+            .unwrap()
+            .to_string();
+        assert_eq!(listed(&lands), timing::LANDS);
+        for t in model::TARGETS {
+            serde_json::from_value::<Target>(json!(t)).unwrap();
+        }
+        for w in model::WAVES {
+            serde_json::from_value::<Wave>(json!(w)).unwrap();
+        }
+        for k in memory::KINDS {
+            serde_json::from_value::<Kind>(json!(k)).unwrap();
+        }
+        assert!(serde_json::from_value::<Target>(json!("zz")).is_err());
+        assert!(serde_json::from_value::<Wave>(json!("zz")).is_err());
+        assert!(serde_json::from_value::<Kind>(json!("zz")).is_err());
+        // Every param, as lanes and links describe them, with its own range.
+        let doc = of("project").unwrap();
+        for def in ["lane", "link"] {
+            let branches = doc["$defs"][def]["oneOf"].as_array().unwrap();
+            assert_eq!(branches.len(), Param::ALL.len());
+            for (b, p) in branches.iter().zip(Param::ALL) {
+                assert_eq!(b["properties"]["param"]["const"], p.id());
+                serde_json::from_value::<Param>(json!(p.id())).unwrap();
+            }
+        }
+        assert_eq!(
+            doc["$defs"]["layer"]["properties"]["voice"]["enum"],
+            json!(model::VOICES)
+        );
+    }
+
+    #[test]
+    fn only_the_declared_keywords_are_used() {
+        fn walk(v: &Value, at: &str) {
+            if let Value::Object(m) = v {
+                for (k, x) in m {
+                    assert!(KEYWORDS.contains(&k.as_str()), "{at}: {k}");
+                    match k.as_str() {
+                        "properties" | "$defs" => {
+                            for (name, sub) in x.as_object().unwrap() {
+                                walk(sub, &format!("{at}/{k}/{name}"));
+                            }
+                        }
+                        "items" | "additionalProperties" => walk(x, &format!("{at}/{k}")),
+                        "oneOf" | "allOf" => {
+                            for (i, sub) in x.as_array().unwrap().iter().enumerate() {
+                                walk(sub, &format!("{at}/{k}/{i}"));
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+            }
+        }
+        let all = command(None).unwrap();
+        for (name, entry) in all["inputs"].as_object().unwrap() {
+            walk(&entry["schema"], name);
+            let entry_doc = &entry["schema"];
+            assert_eq!(entry_doc["$schema"], DIALECT);
+            assert!(
+                !entry_doc["examples"].as_array().unwrap().is_empty(),
+                "{name}"
+            );
+        }
+        assert_eq!(all["version"], env!("CARGO_PKG_VERSION"));
+        assert_eq!(
+            all["inputs"]["project"]["schema"]["properties"]["version"]["const"],
+            1
+        );
+    }
+
+    #[test]
+    fn explain_names_the_field_where_it_is_and_what_is_allowed() {
+        // Through the real parsers: the message up to serde's position.
+        let say = |name: &str, input: &str| {
+            let text = match name {
+                "edit" => edit::apply(&crate::testing::ensemble(), input).unwrap_err(),
+                "new" => new::run(std::path::Path::new("/nonexistent/n.json"), input).unwrap_err(),
+                "fit" => timing::fit(input).unwrap_err(),
+                _ => {
+                    let e = serde_json::from_str::<crate::model::Project>(input).unwrap_err();
+                    explain(name, input, &e)
+                }
+            };
+            let text = text.split(" (at line ").next().unwrap().to_string();
+            text.split_once(": ")
+                .filter(|(head, _)| head.starts_with("invalid "))
+                .map_or(text.clone(), |(_, rest)| rest.to_string())
+        };
+        assert_eq!(
+            say(
+                "edit",
+                r#"[{"op":"tempo","bpm":120},{"op":"insert","layer":"bass","note":{"beat":0,"len":1,"key":300,"vel":9}}]"#
+            ),
+            "op 1 (insert): note.key must be in 0..=127, got 300"
+        );
+        assert_eq!(
+            say("edit", r#"{"op":"sett"}"#),
+            "op 0 (sett): op: unknown variant \"sett\"; allowed: \"set\", \"insert\", \"modify\", \"remove\", \"automation\", \"lane\", \"remove_lane\", \"gesture\", \"remove_gesture\", \"performance\", \"clear_performance\", \"velocity\", \"tempo\", \"length\", \"section\", \"remove_section\", \"capture\", \"replay\", \"remove_motif\", \"lock\", \"unlock\", \"preferences\", \"reset_preferences\", \"pattern\", \"add_layer\", \"remove_layer\""
+        );
+        assert_eq!(
+            say(
+                "edit",
+                r#"{"op":"set","layer":"bass","param":"drive","value":"x"}"#
+            ),
+            // set's value is any JSON for serde; the op itself checks it.
+            "op 0 (set): value: drive expected number, got string \"x\""
+        );
+        assert_eq!(
+            say(
+                "new",
+                r#"{"title":"t","bpm":90,"beats":8,"layers":[{"id":"a","voice":"pad","gian":1}]}"#
+            ),
+            "layers[0] (a): unknown field `gian`; allowed fields: gain, id, pan, space, tone, voice"
+        );
+        assert_eq!(
+            say(
+                "fit",
+                r#"{"seconds":3,"markers":[{"id":"m","at":1,"land":"beat"}]}"#
+            ),
+            "markers[0] (m): land: unknown variant \"beat\"; allowed: \"grid\", \"note\""
+        );
+        assert_eq!(
+            say(
+                "project",
+                r#"{"version":1,"title":"t","bpm":90,"beats":8,"seed":0,"layers":[{"id":"a","voice":"pad","gain":1,"pan":0,"tone":0,"space":0,"mute":false,"notes":[],"automation":[],"bass_mono_hz":"x"}]}"#
+            ),
+            "layers[0] (a): bass_mono_hz must be a number: 0 or in 40..=300, got string \"x\""
+        );
+    }
+}

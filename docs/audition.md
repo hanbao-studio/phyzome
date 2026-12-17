@@ -1,0 +1,110 @@
+# Audition a range of the print
+
+`audition FILE OUT.wav JSON` writes any beat range of a score's mix to a new WAV, optionally soloing or muting layers. It is built from the [stem cache](cache.md), so after a one-layer edit only that layer is synthesized. On a small desktop machine with four threads, four bars (10 s) of the six-layer example below took about 0.3 s with nothing changed and 0.4 s after a bass change.
+
+An audition is **not an approximation**. It holds exactly the samples a `render` of the same score would hold in those frames:
+
+- **Without `solo` or `mute`**, the WAV's sample data is byte-identical to the same frames of `render`'s `mix.wav`.
+- **With `solo` or `mute`**, each sample is the integer sum of the 24-bit words of the selected layers' stems from that same `render`.
+
+So what you hear in an audition is what the print contains. There is one sound, not a preview of it.
+
+## Try it
+
+With the installed `phyzome`, on an eight-bar score with six layers built first:
+
+```bash
+set -eu
+work=$(mktemp -d)
+echo "$work"
+phyzome new "$work/take.json" '{"title":"Eight bars","bpm":96,"bars":8,"layers":[{"id":"pad","voice":"pad"},{"id":"bass","voice":"round"},{"id":"lead","voice":"pluck"},{"id":"kick","voice":"thump"},{"id":"snare","voice":"rim"},{"id":"hat","voice":"tick"}]}' > /dev/null
+phyzome edit "$work/take.json" '[{"op":"pattern","pattern":{"layer":"pad","start":0,"end":32,"step":1,"chord":[57,60,64,67],"order":"up","vel":60}},
+  {"op":"pattern","pattern":{"layer":"bass","start":0,"end":32,"step":2,"key":45,"vel":90}},
+  {"op":"pattern","pattern":{"layer":"lead","start":8,"end":32,"step":0.5,"chord":[69,72,76],"order":"up","rhythm":"X.xx.x.x","vel":76}},
+  {"op":"pattern","pattern":{"layer":"kick","start":0,"end":32,"step":1,"key":36,"rhythm":"X.xx","vel":96,"accent":112}},
+  {"op":"pattern","pattern":{"layer":"snare","start":1,"end":32,"step":2,"key":38,"vel":90}},
+  {"op":"pattern","pattern":{"layer":"hat","start":0,"end":32,"step":0.5,"key":44,"rhythm":".x","vel":60}}]' > /dev/null
+# Bars 5-8: beats 16 to 32 at 96 BPM, 10 s.
+phyzome audition "$work/take.json" "$work/before.wav" '{"start":16,"end":32}'
+phyzome edit "$work/take.json" '{"op":"set","layer":"bass","param":"tone","value":0.62}'
+phyzome audition "$work/take.json" "$work/after.wav" '{"start":16,"end":32}'
+phyzome audition "$work/take.json" "$work/bass-alone.wav" '{"start":16,"end":32,"solo":["bass"]}'
+```
+
+The second audition reports `"synthesized":["bass"]` and lists the other five layers under `"reused"`. The third gives the bass's own sample peak over those bars in `layer_peaks_dbfs`.
+
+## Request
+
+One JSON object. Unknown fields, `null` values and anything but numbers and lists of strings are refused. At most 64 KiB.
+
+| Field | Meaning | Default |
+| --- | --- | --- |
+| `start` | First beat, inclusive. `0 <= start <= beats` | `0` |
+| `end` | Last beat, exclusive. `start < end <= beats` | the end of the print, including the fixed 4 s tail |
+| `solo` | Layer ids. Only these are summed | every layer |
+| `mute` | Layer ids. These are left out | none |
+
+- `{}` is the whole mix, tail included. `{"start":24}` on the example above (32 beats) is its last two bars plus the tail. `{"start":32}` (the score's length) is the tail alone.
+- Beats become frames exactly as the renderer places notes: `round(beats × 60 × 48000 / bpm)`, halves rounded away from zero. A range shorter than one frame is refused.
+- Each id in `solo` and `mute` must be a layer of the score and listed once. An id in both lists, or a selection that leaves no layer, is refused. With both lists, `mute` only removes layers that `solo` named.
+- Solo and mute exist only in the audition. They never change the project, its undo journal or anything else on disk except the new WAV and the cache.
+- There are no fades, loops, gain or times in seconds. A range starts and stops on the frames you ask for. For a finished file of an exact length in seconds, with a fade and a target loudness, use [`deliver`](delivery.md).
+
+## Why a muted layer still counts toward the trim
+
+When the sum of all layers would overload, the print scales every stem by one **common trim** (`common_trim_db` in `render`'s response; `phyzome guide mixing`). An audition always uses the trim of the **full score with all its layers**, including layers left out by `solo` or `mute`. That is what makes an audition comparable with the print: a soloed bass is the bass stem you would get from `render`, at the level it has in the mix.
+
+This differs from muting a layer **in the score** with `edit` (`{"op":"set","layer":"rim","param":"mute","value":true}`). A score mute changes the print itself: the layer becomes silent, and if it was pushing the mix over the limit, the trim of every other stem can change. A layer muted in the score is silent in an audition too, exactly as in the print. It can still be soloed; the result is silence, and the response lists it under `silent`.
+
+## When a selection is refused for its level
+
+Every stem of a print, and the mix, are below full scale. A **subset** of the stems can still sum higher than the mix where the layers left out were cancelling them: at a moment where the bass swings negative and the pad positive, muting the bass raises the pad's share of the sum. If any sample of the selection over the range would fall outside the signed 24-bit range, the audition **refuses** with the level and the first frame, instead of clipping or wrapping. Here two loud bass layers and two copies of them half a period later (the test score of `tests/audition.rs`, whose full mix needs no trim) are auditioned without the copies, `{"mute":["c","e"]}`:
+
+```json
+{"ok":false,"error":"audition: the selected layers sum to +0.16 dBFS at frame 453, beyond 24-bit full scale; the layers left out cancel them there in the print. Refusing rather than clipping: select other layers"}
+```
+
+This cannot happen without `solo` or `mute`. It is rare in practice: it takes layers that cancel each other, typically in a score loud enough to need the common trim.
+
+## Response
+
+One JSON object on stdout. stderr stays empty unless `PHYZOME_CACHE_LOG=1`, which adds the cache's per-layer log line as for `render`.
+
+```json
+{"ok":true,"command":"audition","version":"0.5.1","start":16.0,"end":32.0,
+ "start_frame":480000,"end_frame":960000,"frames":480000,"seconds":10.0,
+ "print_frames":1152000,"includes_tail":false,"common_trim_db":0.0,
+ "layers":["pad","bass","lead","kick","snare","hat"],"layer_peaks_dbfs":null,
+ "synthesized":["bass"],"reused":["pad","lead","kick","snare","hat"],"silent":[]}
+```
+
+- `start_frame` and `end_frame` are frames of the print; the WAV holds `frames` frames.
+- `print_frames` is the length of the full print; `includes_tail` says whether the range reaches past the score into the fixed 4 s tail.
+- `common_trim_db` is the whole score's trim, the same figure `PHYZOME_METERS=1 render` reports.
+- `layers` are the layers summed, in score order.
+- `layer_peaks_dbfs`, with `solo` or `mute`: each selected layer's sample peak over these frames, in dBFS (null for a layer silent there), so the loudest part of a selection can be named. Null for the whole mix, whose peak is the file's own.
+- `synthesized`, `reused` and `silent` cover **every** layer of the score, selected or not, because the trim needs them all. `reused` layers were read from the cache and checked; `silent` layers had nothing to synthesize (muted in the score, no notes, or zero gain). After a one-layer edit, `synthesized` should name only that layer. With `PHYZOME_CACHE=off`, every audible layer is `synthesized`.
+
+## Output file
+
+The rules are the same as for `preview`: `OUT.wav` must end in `.wav` and must not exist. It is written atomically and synced like every other PHYZOME output, never inside an export, never over an existing file, and never where a hidden undo journal, redo file or takes directory for that name already exists. These checks run before any synthesis, so a refused request writes nothing, not even a cache entry. The WAV is 48 kHz stereo 24-bit PCM, like `render`'s.
+
+## The cache
+
+An audition uses the cache exactly as `render` does: `PHYZOME_CACHE=off|on|verify`, `PHYZOME_CACHE_DIR`, `PHYZOME_CACHE_MAX_BYTES` and `PHYZOME_CACHE_LOG`, the same directory rules, and the same fallback to running uncached when the cache is unavailable. Every cached byte used is integrity-checked; a damaged entry is re-synthesized and replaced. With the cache off, an audition gives the same bytes, only slower.
+
+A changed layer is synthesized **in full** on first use and stored, even for a short range. Synthesizing only up to the end of the range would leave the common trim unknown, since it depends on the peak of the whole score. The next audition or `render` then reuses it.
+
+## What it costs
+
+The common trim needs the peak of the whole score, so an audition reads (or synthesizes) every layer in full, even for one beat. What it saves against `render` is everything else: one short WAV instead of seven full ones, no MIDI file, no export fingerprints. Reading the next layer from the cache, or synthesizing it, runs on a second thread while the current one is quantized and summed; the order of the sum is unchanged, so the result does not depend on thread scheduling. `render` and `preview` share that code and are a little faster for it.
+
+## Compare two versions
+
+Add `"compare":["a","b"]` to the request to hear two [takes](takes.md) (or a take and `"@current"`, the project) over the same beats in one file: A, half a second of digital silence, then B. By default the louder half is turned down to the quieter one's BS.1770 loudness, within 0.1 LU, so you judge the music rather than the level. That gain makes the matched half **not** print-exact; `"match":false` writes two halves that are each byte-identical to a plain audition of that version. `start`, `end`, `solo` and `mute` apply to both, in each version's own beats. The response gives `b_start_frame` and, per version, the loudness before and after, the gain and which layers were synthesized or reused. See [the A/B audition](takes.md#ab-audition).
+
+A plain request, without `compare`, is unchanged: same fields, same response, same bytes. `match` and `gap_seconds` without `compare` are refused.
+
+## For later commands
+
+`print_range` in `src/audio.rs` produces the exact printed words of a selection over a frame range, separate from request parsing and WAV writing. [`deliver`](delivery.md) (exact length, ending and loudness) and the A/B audition build on it; `Excerpt::loudness` meters such words with the core BS.1770 meter.

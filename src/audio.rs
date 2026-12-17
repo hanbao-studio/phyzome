@@ -1,0 +1,936 @@
+//! Offline renderer. A stem owns its effects; the mix is the sum of the actual
+//! 24-bit words. At most two unquantized layers are resident at a time: the
+//! one being summed and the one the fetch thread holds (three in the cache's
+//! verify mode, which keeps a cached copy beside the fresh synthesis).
+use crate::{
+    control::{Cursor, Param},
+    model::{Layer, Project},
+};
+use std::collections::BTreeMap;
+use std::fs::{self, File};
+use std::io::{self, BufWriter, Write};
+use std::path::Path;
+
+mod audition;
+mod cache;
+mod deliver;
+mod effects;
+mod preview;
+mod voices;
+pub(crate) use audition::{audition, audition_catalog};
+pub(crate) use cache::{Stems, catalog as cache_catalog, command as cache_command};
+pub(crate) use deliver::{catalog as deliver_catalog, deliver, fit_file};
+pub(crate) use preview::{preview, preview_catalog};
+
+const RATE: usize = 48_000;
+const PCM: f32 = 8_388_608.;
+const LIMIT: f32 = 0.94;
+type Stereo = [f32; 2];
+
+fn automation(layer: &Layer, frames: usize, beat: f64) -> Vec<f32> {
+    let mut values = Vec::with_capacity(frames);
+    let mut value = layer.automation.first().map_or(0.5, |p| p.value);
+    for p in &layer.automation {
+        let count = (p.beat * beat).round() as usize - values.len();
+        for i in 0..count {
+            values.push((value + (p.value - value) * i as f64 / count as f64) as f32);
+        }
+        value = p.value;
+    }
+    values.resize(frames, value as f32);
+    values
+}
+
+// Independent random streams: adding/muting a different part can't retune this one.
+fn layer_seed(layer: &Layer, seed: u64) -> u64 {
+    layer
+        .id
+        .bytes()
+        .fold(seed, |s, b| (s ^ b as u64).wrapping_mul(0x100000001b3))
+}
+
+/// A layer that makes no sound at all. The stem cache skips these too.
+pub(crate) fn silent(layer: &Layer, beat: f64) -> bool {
+    layer.mute
+        || layer.notes.is_empty()
+        || (layer.gain == 0. && !Cursor::new(layer, beat).active(Param::Gain))
+}
+
+fn layer_audio(
+    layer: &Layer,
+    frames: usize,
+    beat: f64,
+    seed: u64,
+) -> (Vec<Stereo>, effects::Meters) {
+    let mut audio = vec![[0.; 2]; frames];
+    if silent(layer, beat) {
+        return (audio, effects::Meters::default());
+    }
+    let curve = automation(layer, frames, beat);
+    let seed = layer_seed(layer, seed);
+    if layer.performance.is_some() || !layer.lanes.is_empty() || !layer.gestures.is_empty() {
+        voices::perform(&mut audio, &curve, layer, beat, seed);
+    } else {
+        for note in &layer.notes {
+            let start = (note.beat * beat).round() as usize;
+            let end = ((note.beat + note.len) * beat).round() as usize;
+            voices::sound(
+                &mut audio[start..],
+                &curve[start..],
+                layer,
+                note,
+                end - start,
+                seed ^ (start as u64 * 128 + note.key as u64),
+                start,
+            );
+        }
+    }
+    if layer.voice == "poly" && layer.space > 0. {
+        voices::chorus(&mut audio, layer.space as f32);
+    }
+    let meters = effects::finish(&mut audio, layer, beat);
+    (audio, meters)
+}
+
+fn wav<T: Copy + Into<f64>>(path: &Path, samples: &[[T; 2]]) -> io::Result<File> {
+    let mut out = BufWriter::with_capacity(65536, File::create(path)?);
+    write_wav(&mut out, samples)?;
+    out.into_inner().map_err(io::IntoInnerError::into_error)
+}
+
+/// The signed 24-bit range a WAV word can hold.
+const MIN_WORD: f64 = -8_388_608.;
+const MAX_WORD: f64 = 8_388_607.;
+
+/// The only place samples become file words. Each must already be a whole
+/// number in the signed 24-bit range: anything else is an error, so no command
+/// can wrap a sample (keeping the low three bytes of +8,388,608 would write
+/// −8,388,608). Valid words are written exactly as before.
+fn write_wav<T: Copy + Into<f64>>(out: &mut impl Write, samples: &[[T; 2]]) -> io::Result<()> {
+    let bytes = samples.len() as u32 * 6;
+    out.write_all(b"RIFF")?;
+    out.write_all(&(36 + bytes).to_le_bytes())?;
+    out.write_all(b"WAVEfmt ")?;
+    out.write_all(&16u32.to_le_bytes())?;
+    out.write_all(&1u16.to_le_bytes())?;
+    out.write_all(&2u16.to_le_bytes())?;
+    out.write_all(&(RATE as u32).to_le_bytes())?;
+    out.write_all(&(RATE as u32 * 6).to_le_bytes())?;
+    out.write_all(&6u16.to_le_bytes())?;
+    out.write_all(&24u16.to_le_bytes())?;
+    out.write_all(b"data")?;
+    out.write_all(&bytes.to_le_bytes())?;
+    for (i, sample) in samples.iter().flatten().enumerate() {
+        let x: f64 = (*sample).into();
+        if !((MIN_WORD..=MAX_WORD).contains(&x) && x.fract() == 0.) {
+            return Err(io::Error::other(format!(
+                "sample {x} at frame {} is not a signed 24-bit word; refusing to wrap or truncate it",
+                i / 2
+            )));
+        }
+        out.write_all(&(x as i32).to_le_bytes()[..3])?;
+    }
+    out.flush()
+}
+
+/// Write to an empty staging directory. Validate IDs and resource bounds before
+/// allocating or opening any files. Uncached, as in v0.3.
+pub fn render(project: &Project, out: &Path) -> Result<(), String> {
+    render_metered(project, out, &mut Stems::off()).map(|_| ())
+}
+
+#[derive(serde::Serialize)]
+pub(crate) struct Report {
+    common_trim_db: f32,
+    stems: BTreeMap<String, effects::Meters>,
+    tail_risk: bool,
+    advice: &'static str,
+    /// Each stem's largest word magnitude as written (after the common trim).
+    /// Not part of the `PHYZOME_METERS` line, which keeps its keys.
+    #[serde(skip)]
+    stem_peaks: BTreeMap<String, f32>,
+    /// With a common trim: the stems' and the mix's peak words before it.
+    #[serde(skip)]
+    before_trim: Option<(BTreeMap<String, f32>, f32)>,
+}
+
+impl Report {
+    /// Each layer's stem sample peak in dBFS (null for a silent stem), in
+    /// score order: `render`'s `stems[].peak_dbfs`.
+    pub(crate) fn stem_peak_dbfs(&self, layer: &str) -> Option<f64> {
+        self.stem_peaks
+            .get(layer)
+            .and_then(|p| crate::loudness::peak_dbfs(*p as u32))
+    }
+
+    /// With a common trim, the stems with the highest peaks before it (at
+    /// most three, loudest first) and the mix's peak before it, in dBFS
+    /// (above zero where they passed full scale). Empty and `None` without.
+    pub(crate) fn before_trim(&self) -> (Vec<(String, f64)>, Option<f64>) {
+        match &self.before_trim {
+            None => (vec![], None),
+            Some((stems, mix)) => (loudest(stems, 3), crate::loudness::peak_dbfs(*mix as u32)),
+        }
+    }
+}
+
+/// The `n` highest peaks (words) as dBFS, loudest first; ties by name.
+fn loudest(peaks: &BTreeMap<String, f32>, n: usize) -> Vec<(String, f64)> {
+    let mut all: Vec<(String, f64)> = peaks
+        .iter()
+        .filter_map(|(id, p)| crate::loudness::peak_dbfs(*p as u32).map(|d| (id.clone(), d)))
+        .collect();
+    all.sort_by(|a, b| b.1.total_cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
+    all.truncate(n);
+    all
+}
+
+pub(crate) fn render_metered(
+    project: &Project,
+    out: &Path,
+    cache: &mut Stems,
+) -> Result<Report, String> {
+    project.validate()?;
+    if fs::read_dir(out)
+        .map_err(|e| e.to_string())?
+        .next()
+        .is_some()
+    {
+        return Err("expected an empty audio staging directory".into());
+    }
+    render_wavs(project, out, cache).map_err(|e| format!("render WAV: {e}"))
+}
+
+fn render_wavs(project: &Project, out: &Path, cache: &mut Stems) -> io::Result<Report> {
+    let stems = out.join("stems");
+    fs::create_dir(&stems)?;
+    // Start each file's write to disk while the next layer is mixed: syncing
+    // dominated a cached print. The export is still synced and fingerprinted
+    // file by file before publishing. Any early sync error fails the render,
+    // since a later fsync may not report it again.
+    let mut syncs = vec![];
+    let mut sync = |file: File| {
+        // If no thread can be started, the fingerprint pass still syncs.
+        if let Ok(handle) = std::thread::Builder::new().spawn(move || file.sync_all()) {
+            syncs.push(handle);
+        }
+    };
+    let print = print_words(project, cache, |layer, audio, _pass| {
+        sync(wav(&stems.join(format!("{}.wav", layer.id)), audio)?);
+        Ok(())
+    })?;
+    sync(wav(&out.join("mix.wav"), &print.mix)?);
+    for handle in syncs {
+        handle
+            .join()
+            .map_err(|_| io::Error::other("sync thread panicked"))??;
+    }
+    Ok(print.report)
+}
+
+struct Print {
+    mix: Vec<[f64; 2]>,
+    gain: f32,
+    report: Report,
+}
+
+/// The common trim in dB, as reported. Only reported: the samples use `gain`.
+///
+/// On Linux this goes through the 64-bit `log10` and rounds to `f32`, instead
+/// of calling `f32::log10`. glibc 2.43 gave `log10f` a new symbol version, and
+/// that one call would make the Linux binary need glibc 2.43 rather than 2.34.
+/// With glibc 2.43 both give the same bits for every `f32`
+/// (`trim_db_is_unchanged_for_every_f32`, run with `--ignored`), so no
+/// reported figure differs from `f32::log10`'s. Other targets keep
+/// `f32::log10` exactly.
+fn trim_db(gain: f32) -> f32 {
+    #[cfg(all(target_os = "linux", target_env = "gnu"))]
+    let log = match gain.to_bits() {
+        // The one f32 (about 6.3e-30) where rounding twice misses: its exact
+        // log10 lies just under the halfway point of two neighbouring f32
+        // values, the f64 result lands exactly on it, and ties-to-even goes
+        // the wrong way. This is the correctly rounded value, which glibc
+        // 2.43's `log10f` returns.
+        0x0EFE_EE7A => f32::from_bits(0xC1E9_9D23),
+        _ => f64::from(gain).log10() as f32,
+    };
+    #[cfg(not(all(target_os = "linux", target_env = "gnu")))]
+    let log = gain.log10();
+    20. * log
+}
+
+/// Frames per beat, and the print length including the fixed 4 s tail.
+pub(crate) fn grid(project: &Project) -> (f64, usize) {
+    let beat = 60. * RATE as f64 / project.bpm;
+    (beat, (project.beats * beat).round() as usize + 4 * RATE)
+}
+
+/// The renderer's frames per beat for a project.
+#[cfg(test)]
+pub(crate) fn frames_per_beat(project: &Project) -> f64 {
+    grid(project).0
+}
+
+// A preview needs exactly the same whole-score trim and integer stem sum.
+// A retry replaces any first-pass stem handed to the sink, which is told the
+// pass. The cache returns exactly what `layer_audio` would, so the second pass
+// reads the pre-trim audio back instead of synthesizing it again.
+fn print_words(
+    project: &Project,
+    cache: &mut Stems,
+    mut stem: impl FnMut(&Layer, &[Stereo], usize) -> io::Result<()>,
+) -> io::Result<Print> {
+    let (beat, frames) = grid(project);
+    // Keep integer precision even if several hot stems cancel at the end.
+    let mut mix = vec![[0f64; 2]; frames];
+    let mut gain = 1.;
+    // The first pass's stem peaks and mix peak, when they forced a trim.
+    let mut before_trim = None;
+    // Never bring a quiet mix up. Only if a file would overload, repeat with
+    // one common trim, leaving a margin for rounding on the second pass.
+    for pass in 1..=2 {
+        let mut peak = 0f32;
+        let mut readings = BTreeMap::new();
+        let mut stem_peaks = BTreeMap::new();
+        mix.fill([0.; 2]);
+        each_layer(project, cache, frames, beat, pass, |layer, audio| {
+            let (mut audio, meters) = audio;
+            readings.insert(layer.id.clone(), meters);
+            // This stem's own peak word: the same one comparison per sample
+            // as a running peak over every stem, which is its maximum.
+            let mut top = 0f32;
+            for (x, sum) in audio.iter_mut().flatten().zip(mix.iter_mut().flatten()) {
+                *x = (*x * gain * PCM).round();
+                if !x.is_finite() {
+                    return Err(io::Error::other(format!(
+                        "non-finite sample in {}",
+                        layer.id
+                    )));
+                }
+                top = top.max(x.abs());
+                *sum += f64::from(*x);
+            }
+            peak = peak.max(top);
+            stem_peaks.insert(layer.id.clone(), top);
+            if peak <= LIMIT * PCM {
+                stem(layer, &audio, pass)?;
+            }
+            Ok(())
+        })?;
+        let mut mix_peak = 0f32;
+        for x in mix.iter().flatten() {
+            mix_peak = mix_peak.max(x.abs() as f32);
+        }
+        peak = peak.max(mix_peak);
+        if peak <= LIMIT * PCM {
+            return Ok(Print {
+                mix,
+                gain,
+                report: Report {
+                    common_trim_db: trim_db(gain),
+                    tail_risk: readings.values().any(|m| m.last_2s_peak >= 0.0001),
+                    stems: readings,
+                    advice: "Fixed 4 s tail. Pad the score with silent beats to check for later echoes.",
+                    stem_peaks,
+                    before_trim,
+                },
+            });
+        }
+        if !peak.is_finite() {
+            return Err(io::Error::other("non-finite mix peak"));
+        }
+        before_trim = Some((stem_peaks, mix_peak));
+        gain = 0.93 * PCM / peak;
+    }
+    Err(io::Error::other("mix exceeds safe range"))
+}
+
+/// Hand every layer's pre-trim audio to `add`, in score order. A second thread
+/// fetches the next layer (from the cache, or by synthesis) while `add` works
+/// on this one, so reading and synthesis overlap quantizing and summing. The
+/// order, and so every sum, peak and sink call, is the same as fetching one by
+/// one. At most two unquantized layers are resident (three in verify mode,
+/// which compares a cached copy with a fresh synthesis). After an error in
+/// `add`, the fetch thread finishes the layer it is working on (it may be
+/// synthesizing it) before this returns. Without a thread, one by one.
+fn each_layer(
+    project: &Project,
+    cache: &mut Stems,
+    frames: usize,
+    beat: f64,
+    pass: usize,
+    mut add: impl FnMut(&Layer, (Vec<Stereo>, effects::Meters)) -> io::Result<()>,
+) -> io::Result<()> {
+    let fetch =
+        |cache: &mut Stems, layer| cache.layer_audio(layer, frames, beat, project.seed, pass);
+    let threaded = std::thread::scope(|scope| {
+        // A rendezvous: the fetcher holds at most one layer the sum hasn't taken.
+        let (tx, rx) = std::sync::mpsc::sync_channel(0);
+        let cache = &mut *cache;
+        let fetcher = std::thread::Builder::new().spawn_scoped(scope, move || {
+            for layer in &project.layers {
+                let audio = fetch(cache, layer);
+                let failed = audio.is_err();
+                // A closed channel means the sum stopped on an error.
+                if tx.send((layer, audio)).is_err() || failed {
+                    break;
+                }
+            }
+        });
+        if fetcher.is_err() {
+            return Ok(false);
+        }
+        for (layer, audio) in rx {
+            add(layer, audio?)?;
+        }
+        Ok::<_, io::Error>(true)
+    })?;
+    if !threaded {
+        for layer in &project.layers {
+            add(layer, fetch(cache, layer)?)?;
+        }
+    }
+    Ok(())
+}
+
+/// The words a print holds over a frame range, for some of its layers.
+pub(crate) struct Excerpt {
+    /// Signed 24-bit words, frame by frame.
+    words: Vec<[i32; 2]>,
+    /// The whole score's common trim, as in the print's meters.
+    common_trim_db: f32,
+    /// The print's `tail_risk`: some layer was still above −80 dBFS in its
+    /// last two seconds, so the fixed 4 s tail may cut an echo short.
+    tail_risk: bool,
+    /// When asked for: each selected layer's peak word over these frames
+    /// (after the common trim), by layer id.
+    layer_peaks: Option<BTreeMap<String, f32>>,
+}
+
+impl Excerpt {
+    /// BS.1770 integrated loudness and sample peak of these words.
+    pub(crate) fn loudness(&self) -> crate::loudness::Reading {
+        crate::loudness::measure_words(&self.words)
+    }
+
+    /// Each selected layer's sample peak over the excerpt in dBFS (null when
+    /// silent there), in score order; `None` when not asked for.
+    pub(crate) fn layer_peaks_dbfs(&self, project: &Project) -> Option<serde_json::Value> {
+        let peaks = self.layer_peaks.as_ref()?;
+        Some(
+            project
+                .layers
+                .iter()
+                .filter_map(|l| {
+                    let p = peaks.get(&l.id)?;
+                    Some((
+                        l.id.clone(),
+                        serde_json::json!(crate::loudness::peak_dbfs(*p as u32)),
+                    ))
+                })
+                .collect::<serde_json::Map<_, _>>()
+                .into(),
+        )
+    }
+
+    /// The selected layers with the highest peaks over the excerpt, loudest
+    /// first, at most `n` (empty when not asked for).
+    pub(crate) fn loudest(&self, n: usize) -> Vec<(String, f64)> {
+        self.layer_peaks.as_ref().map_or(vec![], |p| loudest(p, n))
+    }
+}
+
+/// Exactly what a print of `project` holds over `frames` for the layers marked
+/// in `selection` (aligned with `project.layers`): those frames of `mix.wav`
+/// when every layer is selected, else the integer sum of the selected stems'
+/// words. Every layer counts toward the common trim, selected or not, so an
+/// excerpt is always comparable with the print. A changed layer is synthesized
+/// in full: synthesizing only up to the range would leave the trim unknown.
+///
+/// A subset of stems can sum higher than the mix where the layers left out
+/// were cancelling. Such a selection is refused rather than clipped or wrapped.
+///
+/// With `layer_peaks`, also each selected layer's peak over `frames`: free
+/// for a partial selection (read while summing), one more read of the range
+/// per layer when every layer is selected (only `deliver` and `fit` ask).
+pub(crate) fn print_range(
+    project: &Project,
+    cache: &mut Stems,
+    selection: &[bool],
+    frames: std::ops::Range<usize>,
+    layer_peaks: bool,
+) -> Result<Excerpt, String> {
+    assert_eq!(selection.len(), project.layers.len());
+    let all = selection.iter().all(|&s| s);
+    // Integer words in f64, exact as in the mix, so no pass can overflow.
+    let mut sum = vec![[0f64; 2]; if all { 0 } else { frames.len() }];
+    let mut peaks = BTreeMap::new();
+    let mut current = 0;
+    let print = print_words(project, cache, |layer, words, pass| {
+        // A retry with the common trim hands every stem again.
+        if pass != current {
+            sum.fill([0.; 2]);
+            peaks.clear();
+            current = pass;
+        }
+        let index = project.layers.iter().position(|l| l.id == layer.id);
+        if !index.is_some_and(|i| selection[i]) {
+            return Ok(());
+        }
+        if all {
+            if layer_peaks {
+                let top = words[frames.clone()]
+                    .iter()
+                    .flatten()
+                    .fold(0f32, |m, x| m.max(x.abs()));
+                peaks.insert(layer.id.clone(), top);
+            }
+            return Ok(());
+        }
+        let mut top = 0f32;
+        for (total, word) in sum.iter_mut().zip(&words[frames.clone()]) {
+            total[0] += f64::from(word[0]);
+            total[1] += f64::from(word[1]);
+            top = top.max(word[0].abs()).max(word[1].abs());
+        }
+        peaks.insert(layer.id.clone(), top);
+        Ok(())
+    })
+    .map_err(|e| e.to_string())?;
+    let sum = if all {
+        &print.mix[frames.clone()]
+    } else {
+        &sum
+    };
+    Ok(Excerpt {
+        words: full_scale(sum).map_err(|(frame, word)| {
+            format!(
+                "the selected layers sum to {:+.2} dBFS at frame {}, beyond 24-bit full scale; \
+                 the layers left out cancel them there in the print. Refusing rather than \
+                 clipping: select other layers",
+                20. * (word.abs() / f64::from(PCM)).log10(),
+                frames.start + frame
+            )
+        })?,
+        common_trim_db: print.report.common_trim_db,
+        tail_risk: print.report.tail_risk,
+        layer_peaks: (layer_peaks || !all).then_some(peaks),
+    })
+}
+
+/// Signed 24-bit words, or the first frame (and its value) that doesn't fit.
+fn full_scale(sum: &[[f64; 2]]) -> Result<Vec<[i32; 2]>, (usize, f64)> {
+    let mut words = Vec::with_capacity(sum.len());
+    for (frame, pair) in sum.iter().enumerate() {
+        if let Some(&x) = pair.iter().find(|x| !(MIN_WORD..=MAX_WORD).contains(*x)) {
+            return Err((frame, x));
+        }
+        words.push(pair.map(|x| x as i32));
+    }
+    Ok(words)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{model::Point, testing::ensemble};
+
+    /// The reported common trim for every `f32` gain, against `f32::log10`
+    /// (`20. * gain.log10()`, what other targets compute). Exhaustive, so a
+    /// few minutes in release; run it on the build machine whenever its glibc
+    /// or compiler changes: `cargo test --release --locked --lib trim_db --
+    /// --ignored`. On a glibc older than 2.43 `f32::log10` calls an older
+    /// `log10f`, which may round differently: the test then reports that.
+    #[test]
+    #[ignore = "exhaustive: 2^32 inputs"]
+    fn trim_db_is_unchanged_for_every_f32() {
+        let mut differ = 0u64;
+        let mut first = None;
+        for bits in 0..=u32::MAX {
+            let gain = std::hint::black_box(f32::from_bits(bits));
+            let (new, old) = (trim_db(gain), 20. * gain.log10());
+            if new.to_bits() != old.to_bits() && !(new.is_nan() && old.is_nan()) {
+                differ += 1;
+                first.get_or_insert((bits, new, old));
+            }
+        }
+        assert_eq!(
+            differ, 0,
+            "first difference (gain bits, new, old): {first:?}"
+        );
+    }
+
+    /// The facts about `trim_db` that hold with any C library: no trim is
+    /// 0 dB, the one double-rounding input gives the correctly rounded value,
+    /// and across the range a trim can take the figure is within a rounding
+    /// step of the exact 64-bit value.
+    #[test]
+    fn trim_db_is_the_rounded_log_of_the_gain() {
+        assert_eq!(trim_db(1.).to_bits(), 0f32.to_bits());
+        #[cfg(all(target_os = "linux", target_env = "gnu"))]
+        assert_eq!(
+            trim_db(f32::from_bits(0x0EFE_EE7A)).to_bits(),
+            (20. * f32::from_bits(0xC1E9_9D23)).to_bits()
+        );
+        assert!(trim_db(0.).is_infinite() && trim_db(0.) < 0.);
+        let mut gain = 1f32;
+        while gain > 1e-6 {
+            let exact = 20. * f64::from(gain).log10();
+            let got = f64::from(trim_db(gain));
+            assert!(
+                (got - exact).abs() <= exact.abs() * 1e-6 + 1e-6,
+                "gain {gain:e}: {got} against {exact}"
+            );
+            gain *= 0.937;
+        }
+    }
+
+    #[test]
+    fn analog_controls_change_the_signal_on_each_voice() {
+        use crate::model::{Note, Synth, Target, Wave};
+        let mut layer = ensemble().layers.remove(0);
+        for voice in ["round", "poly", "velvet"] {
+            layer.voice = voice.into();
+            let patch = Synth::for_voice(voice).unwrap();
+            let note = Note {
+                beat: 0.,
+                len: 0.5,
+                key: if voice == "round" { 36 } else { 62 },
+                vel: 104,
+            };
+            let play = |patch, cc, tone| {
+                let mut l = layer.clone();
+                l.tone = tone;
+                l.synth = Some(patch);
+                let mut out = vec![[0.; 2]; 24000];
+                voices::sound(&mut out, &vec![cc; 24000], &l, &note, 10000, 1, 30000);
+                assert!(out.iter().flatten().all(|x| x.is_finite()));
+                assert_eq!(out[0], [0., 0.]);
+                out
+            };
+            let reference = play(patch, 0.5, 0.5);
+            assert_eq!(reference.iter().all(|s| s[0] == s[1]), voice == "round");
+            assert_eq!(reference, play(patch, 0.5, 0.5));
+            assert_ne!(reference, play(patch, 0.1, 0.5));
+            assert_ne!(reference, play(patch, 0.5, 0.1));
+            if voice == "velvet" {
+                for changed in [
+                    Synth {
+                        thickness: Some(0.),
+                        ..patch
+                    },
+                    Synth {
+                        pwm: Some(0.),
+                        ..patch
+                    },
+                ] {
+                    assert_ne!(reference, play(changed, 0.5, 0.5));
+                }
+            }
+            for tweak in [
+                |s: &mut Synth| s.lfo_hz = 12.,
+                |s: &mut Synth| s.lfo_depth = 1.,
+                |s: &mut Synth| s.lfo_target = Target::Pitch,
+                |s: &mut Synth| s.lfo_wave = Wave::Triangle,
+                |s: &mut Synth| s.detune_cents = 30.,
+                |s: &mut Synth| s.drive = 0.,
+                |s: &mut Synth| s.attack_ms = 100.,
+                |s: &mut Synth| s.release_ms = 10.,
+            ] {
+                let mut changed = patch;
+                tweak(&mut changed);
+                let signal = play(changed, 0.5, 0.5);
+                let delta = signal
+                    .iter()
+                    .zip(&reference)
+                    .map(|(x, y)| (x[0] - y[0]).abs())
+                    .fold(0., f32::max);
+                assert!(delta > 0.0001, "{voice} {changed:?}");
+            }
+            let mut off = patch;
+            off.lfo_depth = 0.;
+            let flat = play(off, 0.5, 0.5);
+            off.lfo_wave = Wave::Triangle;
+            off.lfo_hz = 11.;
+            assert_eq!(flat, play(off, 0.5, 0.5));
+        }
+    }
+
+    #[test]
+    fn kit_controls_are_independent_and_noise_can_be_disabled() {
+        use crate::model::Drum;
+        for mut layer in crate::testing::score("analog").layers {
+            let Some(mut patch) = layer.drum else {
+                continue;
+            };
+            let note = layer.notes[0];
+            let mut play = |patch, seed| {
+                layer.drum = Some(patch);
+                let mut out = vec![[0.; 2]; 19200];
+                voices::sound(&mut out, &[0.5; 19200], &layer, &note, 19200, seed, 0);
+                assert!(out.iter().flatten().all(|x| x.is_finite()));
+                assert_eq!(out[0], [0., 0.]);
+                assert_eq!(out.last(), Some(&[0., 0.]));
+                out
+            };
+            patch.noise = 0.;
+            let clean = play(patch, 1);
+            assert!(clean.iter().any(|x| x[0].abs() > 0.01));
+            assert_eq!(clean, play(patch, 2));
+            for changed in [
+                Drum {
+                    strike: 0.,
+                    ..patch
+                },
+                Drum { body: 0., ..patch },
+                Drum {
+                    decay_ms: 20.,
+                    ..patch
+                },
+                Drum {
+                    damping: 1.,
+                    ..patch
+                },
+                Drum {
+                    tune_semitones: 12.,
+                    ..patch
+                },
+            ] {
+                assert_ne!(clean, play(changed, 1));
+            }
+            assert!(
+                play(
+                    Drum {
+                        body: 0.,
+                        strike: 0.,
+                        ..patch
+                    },
+                    1
+                )
+                .iter()
+                .all(|x| *x == [0.; 2])
+            );
+            patch.noise = 0.5;
+            let wire = play(patch, 3);
+            assert_ne!(clean, wire);
+            assert_eq!(wire, play(patch, 3));
+            assert_ne!(wire, play(patch, 4));
+        }
+    }
+
+    /// A one-layer score for `voice` with sparse notes, on the plain path or
+    /// (with `perform`) the performance path.
+    fn onset_layer(voice: &str, perform: bool, beats: &[f64]) -> Layer {
+        use crate::model::{Drum, Note, Synth};
+        let mut layer = ensemble().layers.remove(0);
+        layer.voice = voice.into();
+        layer.synth = Synth::for_voice(voice);
+        layer.drum = Drum::for_voice(voice);
+        layer.automation.clear();
+        layer.gain = 1.;
+        layer.pan = 0.3;
+        layer.space = 0.4;
+        layer.performance = perform.then(|| crate::control::Performance {
+            stable: true,
+            ..Default::default()
+        });
+        layer.notes = beats
+            .iter()
+            .map(|&beat| Note {
+                beat,
+                len: 0.25,
+                key: if voice == "bass" { 40 } else { 62 },
+                vel: 90,
+            })
+            .collect();
+        layer
+    }
+
+    /// The first frame of the stem that is not exactly zero.
+    fn first_sound(audio: &[Stereo]) -> Option<usize> {
+        audio.iter().position(|s| *s != [0.; 2])
+    }
+
+    #[test]
+    fn every_voice_starts_one_frame_after_its_cue_on_both_paths() {
+        // `cues` reports `round(beat × frames per beat)`; every voice's
+        // envelope is exactly zero there, so the first sample that is not
+        // zero is the next frame. Awkward tempos keep the cue off a whole beat.
+        for voice in crate::model::VOICES {
+            for perform in [false, true] {
+                for bpm in [113.7, 77.77, 241.3] {
+                    let beat = 60. * RATE as f64 / bpm;
+                    let at = 1.3721;
+                    let cue = crate::timing::frame(at, beat);
+                    let frames = cue + RATE;
+                    let layer = onset_layer(voice, perform, &[at]);
+                    let (audio, _) = layer_audio(&layer, frames, beat, 7);
+                    let label = format!("{voice} perform={perform} {bpm}");
+                    assert_eq!(first_sound(&audio), Some(cue + 1), "{label}");
+                    // A note moved by one frame's worth of beats starts one
+                    // frame later.
+                    let moved = at + 1. / beat;
+                    assert_eq!(crate::timing::frame(moved, beat), cue + 1, "{label}");
+                    let layer = onset_layer(voice, perform, &[moved]);
+                    let (later, _) = layer_audio(&layer, frames, beat, 7);
+                    assert_eq!(first_sound(&later), Some(cue + 2), "{label}");
+                    // With stable variation the whole stem moves by exactly one
+                    // frame, except where a voice reads absolute time.
+                    if perform {
+                        // Up to the stem's own end fade, which is fixed in time.
+                        let end = frames - RATE / 4 - 1;
+                        let shifted = later[1..end] == audio[..end - 1];
+                        assert_eq!(
+                            shifted,
+                            !ABSOLUTE_TIME.contains(&voice),
+                            "{label}: whole-stem shift"
+                        );
+                    }
+                }
+            }
+        }
+    }
+
+    /// Voices whose sound depends on the absolute frame, not only on the
+    /// time since the note started: the analog voices' LFO runs on the score
+    /// clock.
+    const ABSOLUTE_TIME: [&str; 3] = ["poly", "round", "velvet"];
+
+    #[test]
+    fn a_note_after_silence_starts_one_frame_after_its_cue() {
+        // Two notes far apart: the second starts in digital silence.
+        for voice in crate::model::VOICES {
+            for perform in [false, true] {
+                let bpm = 97.3;
+                let beat = 60. * RATE as f64 / bpm;
+                let mut layer = onset_layer(voice, perform, &[0.25, 11.6187]);
+                // A room never decays to exact zero; this note must.
+                layer.space = 0.;
+                let second = crate::timing::frame(11.6187, beat);
+                let (mut audio, _) = layer_audio(&layer, second + RATE, beat, 3);
+                assert!(
+                    audio[second] == [0.; 2],
+                    "{voice}: not silent before the cue"
+                );
+                audio.drain(..second);
+                assert_eq!(first_sound(&audio), Some(1), "{voice} perform={perform}");
+            }
+        }
+    }
+
+    #[test]
+    fn wav_words_outside_24_bits_are_refused_not_wrapped() {
+        let mut ok = vec![];
+        write_wav(&mut ok, &[[8_388_607i32, -8_388_608]]).unwrap();
+        assert_eq!(ok[44..], [0xff, 0xff, 0x7f, 0x00, 0x00, 0x80]);
+        for bad in [[8_388_608i32, 0], [0, -8_388_609], [i32::MAX, 0]] {
+            let mut out = vec![];
+            let err = write_wav(&mut out, &[[0, 0], bad]).unwrap_err();
+            assert!(err.to_string().contains("at frame 1"), "{err}");
+        }
+        for bad in [[0.5f64, 0.], [f64::NAN, 0.], [8_388_607.5, 0.]] {
+            assert!(write_wav(&mut vec![], &[bad]).is_err(), "{bad:?}");
+        }
+        assert!(write_wav(&mut vec![], &[[-8_388_608f32, 8_388_607.]]).is_ok());
+    }
+
+    #[test]
+    fn full_scale_is_the_signed_24_bit_range() {
+        let top = f64::from((1 << 23) - 1);
+        let bottom = -f64::from(1 << 23);
+        assert_eq!(
+            full_scale(&[[top, bottom], [0., -0.], [-1., 1.]]),
+            Ok(vec![[8_388_607, -8_388_608], [0, 0], [-1, 1]])
+        );
+        assert_eq!(full_scale(&[[0.; 2], [0., top + 1.]]), Err((1, top + 1.)));
+        assert_eq!(full_scale(&[[bottom - 1., 0.]]), Err((0, bottom - 1.)));
+        assert_eq!(full_scale(&[]), Ok(vec![]));
+    }
+
+    #[test]
+    fn modulation_interpolates_and_holds_endpoints() {
+        let mut l = ensemble().layers.remove(0);
+        l.automation.clear();
+        assert_eq!(automation(&l, 4, 2.), [0.5; 4]);
+        l.automation = vec![
+            Point {
+                beat: 1.,
+                value: 0.,
+            },
+            Point {
+                beat: 3.,
+                value: 1.,
+            },
+        ];
+        assert_eq!(automation(&l, 8, 2.), [0., 0., 0., 0.25, 0.5, 0.75, 1., 1.]);
+    }
+
+    #[test]
+    fn non_finite_samples_cannot_be_cast_to_silent_pcm() {
+        let mut p = ensemble();
+        p.layers.truncate(1);
+        p.layers[0].notes.truncate(1);
+        p.layers[0].notes[0].beat = 0.;
+        p.layers[0].automation.clear();
+        p.beats = 1.;
+        p.layers[0].gain = f64::NAN; // fault injected downstream of validation
+        let dir = tempfile::tempdir().unwrap();
+        let err = render_wavs(&p, dir.path(), &mut Stems::off())
+            .err()
+            .unwrap();
+        assert!(err.to_string().contains("non-finite sample"));
+        assert!(!dir.path().join("mix.wav").exists());
+    }
+
+    #[test]
+    fn all_voices_respond_to_tone_and_modulation() {
+        for mut layer in ensemble().layers {
+            let note = layer.notes[0];
+            let synth = |layer: &Layer, m| {
+                let mut audio = vec![[0.; 2]; 8192];
+                voices::sound(&mut audio, &[m; 8192], layer, &note, 7200, 1, 0);
+                assert_eq!(audio[0], [0.; 2]);
+                assert!(audio.iter().flatten().all(|x| x.is_finite()));
+                audio
+            };
+            layer.tone = 0.;
+            let dark = synth(&layer, 0.);
+            let modulated = synth(&layer, 1.);
+            layer.tone = 1.;
+            let bright = synth(&layer, 0.);
+            for version in [modulated, bright] {
+                let delta = dark
+                    .iter()
+                    .zip(version)
+                    .map(|(x, y)| (x[0] - y[0]).abs())
+                    .fold(0f32, f32::max);
+                assert!(delta > 0.0001, "{}: {delta}", layer.id);
+            }
+        }
+    }
+
+    #[test]
+    fn stem_gain_scales_the_whole_tail() {
+        let mut part = ensemble()
+            .layers
+            .into_iter()
+            .find(|l| l.id == "pluck")
+            .unwrap();
+        part.notes.truncate(1);
+        part.automation.clear();
+        part.pan = -1.;
+        part.gain = 1.;
+        let synth = |l: &Layer| layer_audio(l, RATE, 24000., 123).0;
+        let unity = synth(&part);
+        part.gain = 0.5;
+        let half = synth(&part);
+        assert!(unity[44000..].iter().any(|x| x[0].abs() > 0.00001));
+        assert_eq!(unity.last().unwrap(), &[0.; 2]);
+        for (full, quiet) in unity.iter().zip(half) {
+            assert_eq!(quiet, [full[0] * 0.5, 0.]);
+        }
+        part.space = 0.;
+        let no_fx = synth(&part);
+        assert!(no_fx[44000..].iter().all(|x| x[0].abs() < 0.00001));
+    }
+}

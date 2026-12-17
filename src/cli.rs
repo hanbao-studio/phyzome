@@ -1,0 +1,321 @@
+use crate::{
+    control, diagnose, memory, midi, pattern, recipes, render,
+    store::{self, Step},
+    timing,
+};
+use serde_json::{Value, json};
+use std::{ffi::OsString, path::Path};
+
+/// Every command form, `|`-separated. An installer reads `skill` and
+/// `skill install` from it to learn what a binary can do, so keep each form
+/// starting with its command word.
+pub const USAGE: &str = "phyzome --version | help | skill | skill targets | skill install AGENT|--dir DIR [--create-home] [--force] [--dry-run] | skill uninstall AGENT|--dir DIR [--dry-run] | guide [TOPIC] | licences | params | musician | schema [NAME] | new FILE JSON | recipes [JSON] | diagnose FILE [MIX.wav] | suggest FILE JSON | preview FILE OUT.wav JSON | audition FILE OUT.wav JSON | fit JSON | fit FILE JSON | cues FILE [JSON] | deliver FILE OUT.wav JSON | inspect FILE [--revision] | diff FILE JSON | edit FILE JSON [--if-match HASH] | undo FILE [--if-match HASH] | redo FILE [--if-match HASH] | take FILE save NAME [--if-match HASH] | take FILE list | take FILE restore NAME [--if-match HASH] | take FILE mix JSON [--if-match HASH] | render FILE DIR | midi FILE MIDI | import MIDI FILE | cache status|clear";
+
+/// The one line an agent that has never met PHYZOME needs: what it is and
+/// where the instructions are. `help` prints it, and every refusal of the
+/// command line itself (no command, an unknown one, wrong arguments) carries it.
+pub const HELP: &str = "PHYZOME is a headless music instrument: you write a score as JSON and it prints WAV audio. Start with `phyzome skill`, which prints the full working instructions; `phyzome guide` lists deeper topics and `phyzome schema` describes every input.";
+
+/// The command words, as `help` lists them. `-h` and `--help` are spellings
+/// of `help`.
+pub const COMMANDS: [&str; 27] = [
+    "--version",
+    "help",
+    "skill",
+    "guide",
+    "licences",
+    "params",
+    "musician",
+    "schema",
+    "new",
+    "recipes",
+    "diagnose",
+    "suggest",
+    "preview",
+    "audition",
+    "fit",
+    "cues",
+    "deliver",
+    "inspect",
+    "diff",
+    "edit",
+    "undo",
+    "redo",
+    "take",
+    "render",
+    "midi",
+    "import",
+    "cache",
+];
+
+fn known(command: &str) -> bool {
+    COMMANDS.contains(&command) || command == "-h" || command == "--help" || command == "licenses"
+}
+
+/// What a successful command prints on stdout.
+pub enum Output {
+    /// One JSON object (every command but two).
+    Json(Value),
+    /// Markdown text: `skill`, `guide TOPIC` and `licences`.
+    Text(&'static str),
+}
+
+/// A refusal. `usage` marks a command line PHYZOME could not read (no
+/// command, an unknown one, wrong arguments): its error object also carries
+/// `help` and `usage`.
+pub struct Failure {
+    pub error: String,
+    pub usage: bool,
+}
+
+impl From<String> for Failure {
+    fn from(error: String) -> Self {
+        Self {
+            error,
+            usage: false,
+        }
+    }
+}
+
+impl Failure {
+    /// The error object written to stderr.
+    pub fn report(&self) -> Value {
+        let mut v = json!({"ok": false, "version": env!("CARGO_PKG_VERSION"), "error": self.error});
+        if self.usage {
+            v["help"] = json!(HELP);
+            v["usage"] = json!(USAGE);
+        }
+        v
+    }
+}
+
+/// The usage forms that start with `command`, for a wrong-arguments message.
+/// Forms are separated by ` | `; a `|` without spaces stays inside a form.
+fn forms(command: &str) -> Vec<&'static str> {
+    let wanted = match command {
+        "-h" | "--help" => "help",
+        c => c,
+    };
+    USAGE
+        .trim_start_matches("phyzome ")
+        .split(" | ")
+        .filter(|form| form.split_whitespace().next() == Some(wanted))
+        .collect()
+}
+
+fn usage_failure(args: &[String]) -> Failure {
+    let error = match args.first() {
+        None => format!("no command given. {HELP}"),
+        Some(c) if !known(c) => {
+            format!("unknown command: {}. {HELP}", crate::model::clip(c))
+        }
+        Some(c) => format!(
+            "wrong arguments for {c}; its forms are: phyzome {}. {HELP}",
+            forms(c).join(" | phyzome ")
+        ),
+    };
+    Failure { error, usage: true }
+}
+
+/// Run one command line. Every JSON success object carries `ok`, `command`
+/// and `version`, except `inspect FILE`, which prints exactly the project.
+pub fn run(args: impl Iterator<Item = OsString>) -> Result<Output, Failure> {
+    let args: Vec<String> = args
+        .map(|s| {
+            s.into_string()
+                .map_err(|_| "arguments must be UTF-8".to_string())
+        })
+        .collect::<Result<_, _>>()?;
+    let Some(command) = args.first().map(String::as_str) else {
+        return Err(usage_failure(&args));
+    };
+    match (command, &args[1..]) {
+        ("skill", []) => return Ok(Output::Text(crate::guide::SKILL)),
+        // The licence texts and the notices of the code built into the
+        // binary, which travel with it. `licenses` is the same command.
+        ("licences" | "licenses", []) => return Ok(Output::Text(crate::guide::LICENCES)),
+        ("guide", [topic]) => return Ok(Output::Text(crate::guide::topic(topic)?)),
+        ("inspect", [file]) => {
+            return Ok(Output::Json(
+                serde_json::to_value(store::load(Path::new(file))?).map_err(|e| e.to_string())?,
+            ));
+        }
+        _ => {}
+    }
+    let Some(mut value) = dispatch(command, &args[1..])? else {
+        return Err(usage_failure(&args));
+    };
+    if let Some(object) = value.as_object_mut() {
+        // The project a command changed or read, as given: an agent never
+        // has to guess which file a response is about.
+        if let ("edit" | "undo" | "redo" | "take" | "diff", Some(file)) = (command, args.get(1)) {
+            object.entry("file").or_insert(json!(file));
+        }
+        object.entry("ok").or_insert(json!(true));
+        object.entry("command").or_insert(json!(match command {
+            "--version" => "version",
+            "-h" | "--help" => "help",
+            c => c,
+        }));
+        object
+            .entry("version")
+            .or_insert(json!(env!("CARGO_PKG_VERSION")));
+    }
+    Ok(Output::Json(value))
+}
+
+/// The JSON commands. `Ok(None)`: no such command, or wrong arguments.
+fn dispatch(command: &str, rest: &[String]) -> Result<Option<Value>, String> {
+    match (command, rest) {
+        ("--help" | "-h" | "help", []) => Ok(Some(
+            json!({"help": HELP, "usage": USAGE, "commands": COMMANDS}),
+        )),
+        ("--version", []) => Ok(Some(json!({}))),
+        ("skill", [action]) if action == "targets" => crate::skill::targets().map(Some),
+        ("skill", [action, more @ ..]) if action == "install" => {
+            crate::skill::install(more).map(Some)
+        }
+        ("skill", [action, more @ ..]) if action == "uninstall" => {
+            crate::skill::uninstall(more).map(Some)
+        }
+        ("guide", []) => Ok(Some(crate::guide::list())),
+        ("params", []) => Ok(Some(control::catalog())),
+        ("musician", []) => Ok(Some(json!({
+            "discovery": diagnose::catalog(),
+            "recipes": recipes::catalog(),
+            "preview": crate::audio::preview_catalog(),
+            "audition": crate::audio::audition_catalog(),
+            "timing": timing::catalog(),
+            "deliver": crate::audio::deliver_catalog(),
+            "memory": memory::catalog(),
+            "pattern": pattern::catalog(),
+            "takes": store::takes_catalog(),
+            "cache": crate::audio::cache_catalog()
+        }))),
+        ("schema", []) => crate::schema::command(None).map(Some),
+        ("schema", [name]) => crate::schema::command(Some(name)).map(Some),
+        ("new", [file, input]) => crate::new::run(Path::new(file), input).map(Some),
+        ("recipes", []) => recipes::list("{}").map(Some),
+        ("recipes", [input]) => recipes::list(input).map(Some),
+        ("diagnose", [file]) => diagnose::report(Path::new(file), None).map(Some),
+        ("diagnose", [file, mix]) => {
+            diagnose::report(Path::new(file), Some(Path::new(mix))).map(Some)
+        }
+        ("suggest", [file, input]) => diagnose::suggest(Path::new(file), input).map(Some),
+        ("preview", [file, out, input]) => {
+            crate::audio::preview(Path::new(file), Path::new(out), input).map(Some)
+        }
+        ("audition", [file, out, input]) => {
+            crate::audio::audition(Path::new(file), Path::new(out), input).map(Some)
+        }
+        ("fit", [input]) => timing::fit(input).map(Some),
+        ("fit", [file, input]) => crate::audio::fit_file(Path::new(file), input).map(Some),
+        ("cues", [file]) => timing::cues(Path::new(file), None).map(Some),
+        ("cues", [file, input]) => timing::cues(Path::new(file), Some(input)).map(Some),
+        ("deliver", [file, out, input]) => {
+            crate::audio::deliver(Path::new(file), Path::new(out), input).map(Some)
+        }
+        ("inspect", [file, flag]) if flag == "--revision" => {
+            store::snapshot(Path::new(file), None).map(Some)
+        }
+        ("diff", [file, input]) => store::snapshot(Path::new(file), Some(input)).map(Some),
+        ("edit", [file, input]) => {
+            store::change(Path::new(file), Step::Edit(input), None).map(Some)
+        }
+        ("edit", [file, input, flag, hash]) if flag == "--if-match" => {
+            store::change(Path::new(file), Step::Edit(input), Some(hash)).map(Some)
+        }
+        ("undo", [file]) => store::change(Path::new(file), Step::Undo, None).map(Some),
+        ("undo", [file, flag, hash]) if flag == "--if-match" => {
+            store::change(Path::new(file), Step::Undo, Some(hash)).map(Some)
+        }
+        ("redo", [file]) => store::change(Path::new(file), Step::Redo, None).map(Some),
+        ("redo", [file, flag, hash]) if flag == "--if-match" => {
+            store::change(Path::new(file), Step::Redo, Some(hash)).map(Some)
+        }
+        ("take", [file, rest @ ..]) => take(Path::new(file), rest),
+        ("render", [file, dir]) => {
+            let (meters, sources, replaced) = render::render(Path::new(file), Path::new(dir))?;
+            rendered(Path::new(file), Path::new(dir), meters, sources, replaced).map(Some)
+        }
+        ("cache", [action]) if action == "status" || action == "clear" => {
+            crate::audio::cache_command(action).map(Some)
+        }
+        ("midi", [file, output]) => {
+            let project = store::load(Path::new(file))?;
+            let data = midi::encode(&project)?;
+            store::create_export(Path::new(output), &data)?;
+            Ok(Some(json!({
+                "file": output, "bytes": data.len(), "format": "Standard MIDI file, type 1",
+                "ppq": crate::model::PPQ, "tracks": project.layers.len() + 1,
+                "layers": project.layers.iter().map(|l| &l.id).collect::<Vec<_>>(),
+            })))
+        }
+        ("import", [input, file]) => {
+            let project = midi::decode(&store::read(Path::new(input), 2 << 20)?)?;
+            wrote(Path::new(file), &project).map(Some)
+        }
+        _ => Ok(None),
+    }
+}
+
+/// `render`'s response: every file written, the length and the trim, so
+/// nobody has to guess a path or re-read the export.
+fn rendered(
+    file: &Path,
+    dir: &Path,
+    meters: Value,
+    sources: Value,
+    replaced: bool,
+) -> Result<Value, String> {
+    let project = store::load(file)?;
+    let (_, frames) = crate::audio::grid(&project);
+    let path = |name: &str| dir.join(name).display().to_string();
+    Ok(json!({
+        "dir": dir.display().to_string(), "replaced": replaced,
+        "mix": path("mix.wav"), "midi": path("song.mid"),
+        "stems": project.layers.iter().map(|l| json!({
+            "layer": l.id, "file": path(&format!("stems/{}.wav", l.id)),
+            // The stem's sample peak as written (after the common trim).
+            "peak_dbfs": meters["stem_peak_dbfs"][&l.id],
+        })).collect::<Vec<_>>(),
+        "format": "WAV, 48000 Hz, stereo, 24-bit PCM; every file the same length",
+        "frames": frames, "seconds": frames as f64 / 48_000., "tail_seconds": 4,
+        "common_trim_db": meters["common_trim_db"], "tail_risk": meters["tail_risk"],
+        // With a common trim: which stems (and how high the mix) set it.
+        "loudest_before_trim": meters["loudest_before_trim"],
+        "mix_peak_before_trim_dbfs": meters["mix_peak_before_trim_dbfs"],
+        "synthesized": sources["synthesized"], "reused": sources["reused"], "silent": sources["silent"],
+    }))
+}
+
+/// Write a new project file and say what is in it.
+fn wrote(file: &Path, project: &crate::model::Project) -> Result<Value, String> {
+    store::create(file, &store::serialize(project)?)?;
+    Ok(json!({
+        "file": file.display().to_string(), "title": project.title, "bpm": project.bpm,
+        "beats": project.beats, "seconds": (crate::audio::grid(project).1 - 4 * 48_000) as f64 / 48_000., "seed": project.seed,
+        "layers": project.layers.iter().map(|l| json!({
+            "id": l.id, "voice": l.voice, "notes": l.notes.len()
+        })).collect::<Vec<_>>(),
+    }))
+}
+
+/// `take FILE save|list|restore|mix ...`, each with an optional guard where it
+/// takes an argument.
+fn take(file: &Path, rest: &[String]) -> Result<Option<Value>, String> {
+    let (rest, guard) = match rest {
+        [head @ .., flag, hash] if flag == "--if-match" => (head, Some(hash.as_str())),
+        _ => (rest, None),
+    };
+    match (rest, guard) {
+        ([action], None) if action == "list" => store::take_list(file),
+        ([action, name], _) if action == "save" => store::take_save(file, name, guard),
+        ([action, name], _) if action == "restore" => {
+            store::change(file, Step::Restore(name), guard)
+        }
+        ([action, input], _) if action == "mix" => store::change(file, Step::Mix(input), guard),
+        _ => return Ok(None),
+    }
+    .map(Some)
+}

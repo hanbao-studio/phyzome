@@ -1,0 +1,20 @@
+pub mod audio;
+pub mod cli;
+pub mod control;
+mod diagnose;
+mod edit;
+mod guide;
+mod loudness;
+pub mod memory;
+pub mod midi;
+pub mod model;
+mod new;
+mod pattern;
+mod recipes;
+mod render;
+mod schema;
+mod skill;
+mod store;
+#[cfg(test)]
+mod testing;
+mod timing;

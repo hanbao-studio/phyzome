@@ -1,0 +1,448 @@
+//! Oscillator bank and resonant low-pass shared by poly, velvet and round.
+use super::{DT, Layer, Noise, Note, RATE, Stereo, decay, smooth};
+use crate::control::Performance;
+use crate::model::{Synth, Target, Wave};
+use std::f32::consts::{PI, TAU};
+
+mod performance;
+#[cfg(test)]
+mod tests;
+pub(in crate::audio) use performance::Scheduler;
+pub(super) use performance::{HELD, perform};
+
+// Smooth both sides of a ramp's discontinuity over a sample each (polyBLEP).
+fn ramp(p: f32, step: f32) -> f32 {
+    let x = 2. * p - 1.;
+    if p < step {
+        x + (1. - p / step).powi(2)
+    } else if p > 1. - step {
+        x - (1. + (p - 1.) / step).powi(2)
+    } else {
+        x
+    }
+}
+
+#[derive(Clone)]
+struct Osc {
+    phase: f32,
+    rate: f32,
+    offset: f32,
+    drift: f32,
+    last_edge: Option<(f32, f32)>,
+}
+
+impl Osc {
+    fn new(random: &mut Noise, drift: f32) -> Self {
+        Self {
+            phase: random.next().abs(),
+            rate: 1.57 + 0.95 * random.next(),
+            offset: PI * random.next(),
+            drift: 0.00135 * drift,
+            last_edge: None,
+        }
+    }
+
+    fn wave(&mut self, pitch: f32, t: f32, pulse: f32) -> f32 {
+        self.shaped(pitch, t, pulse, 0.45, 0.115)
+    }
+
+    fn shaped(&mut self, pitch: f32, t: f32, pulse: f32, width: f32, depth: f32) -> f32 {
+        let drift = (t * self.rate + self.offset).sin();
+        let step = pitch * DT * (1. + self.drift * drift);
+        self.phase = (self.phase + step).fract();
+        let mut x = ramp(self.phase, step);
+        if pulse != 0. {
+            // Subtracting a displaced ramp gives a pulse with no DC term.
+            let other = (self.phase + width + depth * drift).fract();
+            // During a PWM sweep the displaced edge can move faster than
+            // the carrier, or even backwards. Widen its BLEP independently.
+            // Fixed PWM retains the original correction, including its sway.
+            let shift = width + depth * drift;
+            let speed = match self.last_edge.replace((shift, depth)) {
+                Some((prev, d)) if d != depth => (step + (shift - prev)).abs(),
+                _ => step,
+            };
+            x -= pulse * ramp(other, speed);
+        }
+        if pitch > 3800. {
+            let fundamental = -(self.phase * TAU).sin() * 0.73;
+            x += smooth((pitch - 3800.) / 2600.) * (fundamental - x);
+        }
+        x
+    }
+}
+
+// Two integrators, trapezoidal rule. Solve the feedback loop within this
+// sample so changes in cutoff and damping don't make the resonance unstable.
+#[derive(Default, Copy, Clone)]
+struct LowPass {
+    band: f32,
+    low: f32,
+}
+
+impl LowPass {
+    fn tick(&mut self, input: f32, g: f32, damping: f32) -> f32 {
+        let band = (self.band + g * (input - self.low)) / (1. + g * (g + damping));
+        let low = self.low + g * band;
+        self.band = 2. * band - self.band;
+        self.low = 2. * low - self.low;
+        low
+    }
+}
+
+pub(super) fn sound(
+    audio: &mut [Stereo],
+    cc: &[f32],
+    layer: &Layer,
+    note: &Note,
+    gate: usize,
+    seed: u64,
+    start: usize,
+) {
+    let mut controls = Controls::new(layer);
+    let mut voice = Voice::new(note, gate, seed, &controls);
+    let cycles = controls.patch.lfo_hz / RATE as f64;
+    for (i, frame) in audio.iter_mut().take(gate + controls.amp.tail).enumerate() {
+        let phase = (cycles * (start + i) as f64).fract() as f32;
+        controls.lfo(phase, controls.patch.lfo_depth as f32);
+        voice.tick(frame, i, cc[i], &controls);
+    }
+}
+
+#[derive(Clone)]
+struct Envelope {
+    rise: f32,
+    decay: f32,
+    sustain: f32,
+    tail: usize,
+}
+
+impl Envelope {
+    fn new(attack: f64, decay: f64, sustain: f64, release: f64) -> Self {
+        Self {
+            rise: attack as f32 * RATE as f32 / 1000.,
+            decay: decay as f32 * RATE as f32 / 1000.,
+            sustain: sustain as f32,
+            tail: (release * RATE as f64 / 1000.).round() as usize,
+        }
+    }
+
+    fn at(&self, i: usize, gate: usize) -> f32 {
+        let held = i.min(gate) as f32;
+        let mut level = smooth(held / self.rise);
+        if self.sustain < 1. && held > self.rise {
+            level = 1. - (1. - self.sustain) * smooth((held - self.rise) / self.decay);
+        }
+        level * smooth((gate + self.tail).saturating_sub(i) as f32 / self.tail as f32)
+    }
+}
+
+// One set of controls per layer, never a table per score frame.
+#[derive(Clone)]
+struct Controls {
+    patch: Synth,
+    p: Performance,
+    bass: bool,
+    amp: Envelope,
+    filter: Envelope,
+    tone: f32,
+    drive: f32,
+    detune: f32,
+    inner: f32,
+    mass: f32,
+    pwm: f32,
+    cutoff: Option<f32>,
+    damping: Option<f32>,
+    pitch_ratio: f32,
+    sweep: f32,
+}
+
+impl Controls {
+    fn new(layer: &Layer) -> Self {
+        let patch = layer
+            .synth
+            .or_else(|| Synth::for_voice(&layer.voice))
+            .unwrap();
+        let p = layer.performance.unwrap_or_default();
+        let detune = (patch.detune_cents as f32 / 1200.).exp2();
+        Self {
+            patch,
+            p,
+            bass: layer.voice == "round",
+            amp: Envelope::new(patch.attack_ms, p.decay_ms, p.sustain, patch.release_ms),
+            filter: Envelope::new(
+                p.filter_attack_ms,
+                p.filter_decay_ms,
+                p.filter_sustain,
+                p.filter_release_ms,
+            ),
+            tone: layer.tone as f32,
+            drive: patch.drive as f32,
+            detune,
+            inner: detune.powf(0.37),
+            mass: patch.thickness.unwrap_or_default() as f32,
+            pwm: patch.pwm.unwrap_or_default() as f32,
+            cutoff: None,
+            damping: None,
+            pitch_ratio: 1.,
+            sweep: 1.,
+        }
+    }
+
+    fn lfo(&mut self, p: f32, depth: f32) {
+        let wave = match self.patch.lfo_wave {
+            Wave::Sine => (TAU * p).sin(),
+            Wave::Triangle => 1. - 4. * (p - 0.5).abs(),
+        } * depth;
+        match self.patch.lfo_target {
+            Target::Pitch => self.pitch_ratio = (wave * 45. / 1200.).exp2(),
+            Target::Filter => self.sweep = (wave * 1.65).exp2(),
+        }
+    }
+}
+
+// Pitch is linear in semitones. A new target interrupts a slide at the
+// *current* pitch, not at either endpoint of the previous transition.
+#[derive(Clone)]
+struct Slide {
+    from: f32,
+    to: f32,
+    start: usize,
+    duration: usize,
+}
+
+impl Slide {
+    fn new(to: f32) -> Self {
+        Self {
+            from: to,
+            to,
+            start: 0,
+            duration: 0,
+        }
+    }
+
+    fn at(&self, i: usize) -> f32 {
+        if i >= self.start + self.duration {
+            self.to
+        } else {
+            self.from + (self.to - self.from) * ((i - self.start) as f32 / self.duration as f32)
+        }
+    }
+
+    fn join(&mut self, i: usize, to: f32, duration: usize) {
+        if self.to != to {
+            self.from = self.at(i);
+            self.start = i;
+            self.duration = duration;
+            self.to = to;
+        }
+    }
+}
+
+const SLEW: usize = RATE * 3 / 1000;
+
+fn frequency(key: f32) -> f32 {
+    440. * ((key - 69.) / 12.).exp2()
+}
+
+#[derive(Clone)]
+struct Voice {
+    gate: usize,
+    held: f32,
+    tap: f32,
+    key: Slide,
+    target_hz: f32,
+    tracking: Slide,
+    velocity: Slide,
+    bank: [Osc; 3],
+    pair: [Osc; 2],
+    filters: [LowPass; 2],
+    polish: [LowPass; 2],
+    lfo: f32,
+    phase: f32,
+}
+
+impl Voice {
+    fn new(note: &Note, gate: usize, seed: u64, c: &Controls) -> Self {
+        let mut noise = Noise(seed);
+        let drift = c.p.drift as f32;
+        let duration = gate as f32 * DT;
+        Self {
+            gate,
+            held: smooth((duration - 0.95) / 1.55),
+            tap: 1. - smooth((duration - 0.18) / 0.28),
+            key: Slide::new(note.key as f32),
+            target_hz: frequency(note.key as f32),
+            tracking: Slide::new(note.key as f32),
+            velocity: Slide::new(note.vel as f32 / 127.),
+            // Seed order is part of the sound of the original patches.
+            bank: std::array::from_fn(|_| Osc::new(&mut noise, drift)),
+            lfo: PI * noise.next(),
+            pair: std::array::from_fn(|_| Osc::new(&mut noise, drift)),
+            filters: [LowPass::default(); 2],
+            polish: [LowPass::default(); 2],
+            phase: 0.,
+        }
+    }
+
+    fn join(&mut self, i: usize, note: &Note, glide: usize) {
+        self.key.join(i, note.key as f32, glide);
+        self.target_hz = frequency(note.key as f32);
+        // Don't turn a pitch step into a step in gain, sub level or cutoff.
+        self.tracking.join(i, note.key as f32, glide.max(SLEW));
+        self.velocity.join(i, note.vel as f32 / 127., SLEW);
+    }
+
+    fn tick(&mut self, frame: &mut Stereo, i: usize, m: f32, c: &Controls) {
+        let t = i as f32 * DT;
+        let env = c.amp.at(i, self.gate);
+        let mut sweep = c.sweep;
+        if c.p.filter_octaves != 0. {
+            sweep *= (c.p.filter_octaves as f32 * c.filter.at(i, self.gate)).exp2();
+        }
+        let base = if i < self.key.start + self.key.duration {
+            frequency(self.key.at(i))
+        } else {
+            self.target_hz
+        };
+        let tracking = if i < self.tracking.start + self.tracking.duration {
+            frequency(self.tracking.at(i))
+        } else {
+            base
+        };
+        let hz = base * c.pitch_ratio;
+        let tracked = tracking * c.pitch_ratio;
+        let vel = self.velocity.at(i);
+        let level = if c.bass { 0.49 } else { 0.32 };
+        let tone = c.tone;
+        let color = 0.48 * tone + 0.45 * m + 0.07 * vel;
+        let gain = level * vel * env;
+        let detune = c.detune;
+        let drift = c.p.drift as f32;
+        let scoop = c.p.scoop as f32;
+        let weight = c.p.stack as f32;
+        let [mid, left, right] = &mut self.bank;
+        let [inner_l, inner_r] = &mut self.pair;
+        let filters = &mut self.filters;
+        let lfo = self.lfo;
+        // The saturator sees the carried filter state. Slew its high-register
+        // taper even when the oscillator changes pitch immediately.
+        let drive = c.drive * (1. - smooth((tracking - 1250.) / 2800.));
+        let warm = |x: f32| x * (1. + 0.46 * drive) / (1. + 1.48 * drive * drive * x * x).sqrt();
+        if c.bass {
+            // Keep the bottom phase-locked. Drift is confined to the quieter
+            // octave above it; no stereo beating or cancellation down low.
+            let bite = decay(t, 10.);
+            self.phase = (self.phase + hz * DT * (1. + 0.014 * scoop * bite)).fract();
+            let sub = (self.phase * TAU).sin();
+            let octave = left.wave(hz * 2. * detune, t, 0.48);
+            let edge = ramp(self.phase, hz * DT);
+            // This pre-filter bandwidth guard follows the actual oscillator.
+            let upper = 1. - smooth((hz - 2100.) / 1700.);
+            let source = 0.98 * sub - upper * (0.44 * edge + 0.53 * octave);
+            let cutoff = c
+                .cutoff
+                .unwrap_or(tracked * 1.6 + 65. + color * color * (700. + 1600. * bite));
+            let g = (PI * DT * (cutoff * sweep).clamp(35., 16_000.)).tan();
+            let x = filters[0].tick(source, g, c.damping.unwrap_or(1.39 - 0.43 * color));
+            let y = gain * warm(x) * (0.88 + 0.12 * bite);
+            frame[0] += y;
+            frame[1] += y;
+        } else if c.patch.thickness.is_some() {
+            // A centered moving pulse and two drifting pairs. The narrower
+            // pair crosses the outer pair so neither side is always sharp.
+            let mass = c.mass;
+            let pwm = c.pwm;
+            let support = smooth((tracking - 195.) / 110.);
+            let inner = c.inner;
+            let sway = (0.87 * t + lfo).sin();
+            let pitch = hz * (1. + 0.0006 * drift * sway - 0.006 * scoop * decay(t, 29.));
+            let width = 0.49 + pwm * 0.15 * sway;
+            let core = mid.shaped(pitch, t, 0.70, width, pwm * 0.08);
+            self.phase = (self.phase + 0.5 * pitch * DT).fract();
+            let center = 0.92 * core - 0.28 * mass * weight * support * (self.phase * TAU).sin();
+            let outer = [
+                left.wave(pitch / detune, t, 0.),
+                right.wave(pitch * detune, t, 0.),
+            ];
+            let inside = [
+                inner_l.shaped(pitch * inner, t, 0.43, 1. - width, pwm * 0.07),
+                inner_r.shaped(pitch / inner, t, 0.43, 1. - width, pwm * 0.07),
+            ];
+            let push = 0.14 * decay(t, 5.4) + 0.09 * smooth(t * 0.65);
+            let sheen = (color + push + 0.072 * sway).max(0.);
+            let cutoff = c
+                .cutoff
+                .unwrap_or(tracked * 1.56 + 90. + 3500. * sheen * sheen)
+                * sweep;
+            let first_hz = if c.cutoff.is_some() {
+                cutoff.clamp(35., 16_000.)
+            } else {
+                cutoff.clamp(55., 15_000.)
+            };
+            let g = (PI * DT * first_hz).tan();
+            let g2 = (PI * DT * (1.65 * cutoff).clamp(90., 16_000.)).tan();
+            for ch in 0..2 {
+                let stack = outer[ch] * (0.27 + 0.49 * mass) + inside[ch] * (0.53 * mass);
+                let source = center + weight * stack;
+                let first = filters[ch].tick(source, g, c.damping.unwrap_or(1.32 - 0.53 * color));
+                let second = self.polish[ch].tick(warm(first), g2, 1.42);
+                frame[ch] += gain * (0.88 + 0.16 * m) * second;
+            }
+        } else {
+            let held = self.held;
+            let tap = self.tap;
+            let slow_wave = (1.09 * t + lfo).sin();
+            let shim = (TAU * 4.3 * t + lfo).sin() * smooth(t * 2.9) * (1. - held);
+            let pitch = hz
+                * (1. + 0.00065 * drift * slow_wave + 0.0026 * drift * m * shim
+                    - 0.008 * scoop * decay(t, 32.));
+            let core = mid.wave(pitch, t, 0.59 - 0.27 * tone);
+            let a = left.wave(pitch / detune, t, 0.);
+            let b = right.wave(pitch * detune, t, 0.);
+            let center = (0.88 - 0.21 * held) * core;
+            let sides = weight * (0.48 + 0.37 * held);
+            let bite = decay(t, 6. + 8. * tap) * (1. - held);
+            let sheen = color + 0.065 * slow_wave + 0.17 * bite + 0.08 * held * smooth(t * 0.49);
+            let cutoff = c
+                .cutoff
+                .unwrap_or(tracked * 1.45 + 105. + 3380. * sheen * sheen);
+            let g = (PI * DT * (cutoff * sweep).clamp(35., 16_000.)).tan();
+            let damping = c.damping.unwrap_or(1.39 - 0.61 * color);
+            let level = gain * (0.85 + 0.19 * m + 0.19 * bite);
+            for (ch, osc) in [a, b].into_iter().enumerate() {
+                let filtered = filters[ch].tick(center + sides * osc, g, damping);
+                frame[ch] += level * warm(filtered);
+            }
+        }
+    }
+}
+
+/// Two moving fractional taps on the opposite channel. This is parallel with
+/// the dry center; the deeper echo and room still belong to the same stem.
+pub(in crate::audio) fn chorus(audio: &mut [Stereo], amount: f32) {
+    let mut line = [[0.; 2]; 1024];
+    for (i, frame) in audio.iter_mut().enumerate() {
+        chorus_tick(&mut line, frame, i, amount);
+    }
+}
+
+pub(in crate::audio) fn chorus_tick(
+    line: &mut [Stereo; 1024],
+    frame: &mut Stereo,
+    i: usize,
+    amount: f32,
+) {
+    line[i % 1024] = *frame;
+    let t = i as f32 * DT;
+    let delays = [
+        640. + 88. * (2.61 * t).sin(),
+        797. + 110. * (2.07 * t).cos(),
+    ];
+    for ch in 0..2 {
+        let pos = i + 1024 - delays[ch] as usize;
+        let x = line[pos % 1024][1 - ch];
+        let y = line[(pos - 1) % 1024][1 - ch];
+        frame[ch] += 0.35 * amount * (x + (y - x) * delays[ch].fract());
+    }
+}

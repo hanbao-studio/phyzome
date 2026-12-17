@@ -1,0 +1,619 @@
+use crate::{
+    control::{Gesture, Lane, Param, Performance},
+    memory::{self, Lock, Preferences, Replay, Section},
+    model::{self, Drum, Layer, Note, Point, Project, Synth, object, objects},
+};
+use serde::Deserialize;
+use serde_json::{Value, json};
+
+/// Most edits in one batch, and the largest edit argument.
+pub(crate) const MAX_EDITS: usize = 256;
+pub(crate) const MAX_INPUT: usize = 128 * 1024;
+
+#[derive(Deserialize)]
+#[serde(tag = "op", rename_all = "snake_case", deny_unknown_fields)]
+pub(crate) enum Edit {
+    Set {
+        layer: String,
+        param: String,
+        value: serde_json::Value,
+    },
+    Insert {
+        layer: String,
+        #[serde(deserialize_with = "object")]
+        note: Note,
+    },
+    Modify {
+        layer: String,
+        index: usize,
+        #[serde(deserialize_with = "object")]
+        note: Note,
+    },
+    Remove {
+        layer: String,
+        index: usize,
+    },
+    Automation {
+        layer: String,
+        #[serde(deserialize_with = "objects")]
+        points: Vec<Point>,
+    },
+    Lane {
+        layer: String,
+        #[serde(deserialize_with = "object")]
+        lane: Lane,
+    },
+    RemoveLane {
+        layer: String,
+        param: Param,
+    },
+    Gesture {
+        layer: String,
+        #[serde(deserialize_with = "object")]
+        gesture: Gesture,
+    },
+    RemoveGesture {
+        layer: String,
+        id: String,
+    },
+    Performance {
+        layer: String,
+        #[serde(deserialize_with = "object")]
+        performance: Performance,
+    },
+    ClearPerformance {
+        layer: String,
+    },
+    Velocity {
+        layer: String,
+        start: f64,
+        end: f64,
+        delta: i8,
+    },
+    Tempo {
+        bpm: f64,
+    },
+    Section {
+        #[serde(deserialize_with = "object")]
+        section: Section,
+    },
+    RemoveSection {
+        id: String,
+    },
+    Capture {
+        id: String,
+        layer: String,
+        start: f64,
+        end: f64,
+    },
+    Replay(Replay),
+    RemoveMotif {
+        id: String,
+    },
+    Lock {
+        #[serde(deserialize_with = "object")]
+        lock: Lock,
+    },
+    Unlock {
+        id: String,
+    },
+    Preferences {
+        #[serde(deserialize_with = "object")]
+        preferences: Preferences,
+    },
+    ResetPreferences {},
+    Pattern {
+        #[serde(deserialize_with = "object")]
+        pattern: crate::pattern::Pattern,
+    },
+    /// A new, empty layer at the end, set up exactly as `new` sets one up.
+    AddLayer(crate::new::LayerSpec),
+    RemoveLayer {
+        layer: String,
+    },
+    /// The score's length in beats; notes, curves and sections must fit it.
+    Length {
+        beats: f64,
+    },
+}
+
+impl Edit {
+    /// The `op` name, for error locations.
+    fn name(&self) -> &'static str {
+        match self {
+            Self::Set { .. } => "set",
+            Self::Insert { .. } => "insert",
+            Self::Modify { .. } => "modify",
+            Self::Remove { .. } => "remove",
+            Self::Automation { .. } => "automation",
+            Self::Lane { .. } => "lane",
+            Self::RemoveLane { .. } => "remove_lane",
+            Self::Gesture { .. } => "gesture",
+            Self::RemoveGesture { .. } => "remove_gesture",
+            Self::Performance { .. } => "performance",
+            Self::ClearPerformance { .. } => "clear_performance",
+            Self::Velocity { .. } => "velocity",
+            Self::Tempo { .. } => "tempo",
+            Self::Section { .. } => "section",
+            Self::RemoveSection { .. } => "remove_section",
+            Self::Capture { .. } => "capture",
+            Self::Replay(_) => "replay",
+            Self::RemoveMotif { .. } => "remove_motif",
+            Self::Lock { .. } => "lock",
+            Self::Unlock { .. } => "unlock",
+            Self::Preferences { .. } => "preferences",
+            Self::ResetPreferences {} => "reset_preferences",
+            Self::Pattern { .. } => "pattern",
+            Self::AddLayer(_) => "add_layer",
+            Self::RemoveLayer { .. } => "remove_layer",
+            Self::Length { .. } => "length",
+        }
+    }
+}
+
+/// Work on a private snapshot. Indexes refer to the result of all preceding edits.
+pub fn apply(original: &Project, input: &str) -> Result<Project, String> {
+    if input.len() > MAX_INPUT {
+        return Err(format!(
+            "edit exceeds 128 KiB ({MAX_INPUT} bytes), got {} bytes",
+            input.len()
+        ));
+    }
+    let edits: Vec<Edit> = if input.trim_start().starts_with('[') {
+        serde_json::from_str(input)
+    } else {
+        serde_json::from_str(input).map(|edit| vec![edit])
+    }
+    .map_err(|e| {
+        format!(
+            "invalid edit: {}",
+            crate::schema::explain("edit", input, &e)
+        )
+    })?;
+    if !(1..=MAX_EDITS).contains(&edits.len()) {
+        return Err(format!(
+            "expected 1..={MAX_EDITS} edits, got {}",
+            edits.len()
+        ));
+    }
+    let mut project = original.clone();
+    for (i, edit) in edits.into_iter().enumerate() {
+        let name = edit.name();
+        edit.checked(&mut project)
+            .map_err(|e| format!("op {i} ({name}): {e}"))?;
+    }
+    Ok(project)
+}
+
+/// Compare the normalized score only. A resized array is one replacement:
+/// shifting indexes aren't a series of edits to different notes.
+pub fn diff(before: &Project, after: &Project) -> Vec<Value> {
+    fn walk(path: &str, a: &Value, b: &Value, out: &mut Vec<Value>) {
+        if a == b {
+            return;
+        }
+        match (a, b) {
+            (Value::Object(x), Value::Object(y)) => {
+                for key in x.keys().chain(y.keys().filter(|k| !x.contains_key(*k))) {
+                    walk(&format!("{path}/{key}"), &a[key], &b[key], out);
+                }
+            }
+            (Value::Array(x), Value::Array(y)) if x.len() == y.len() => {
+                for (i, (left, right)) in x.iter().zip(y).enumerate() {
+                    walk(&format!("{path}/{i}"), left, right, out);
+                }
+            }
+            _ => out.push(json!({"path":path,"before":a,"after":b})),
+        }
+    }
+    let mut out = vec![];
+    walk("", &json!(before), &json!(after), &mut out);
+    out
+}
+
+fn target<'a>(project: &'a mut Project, id: &str) -> Result<&'a mut Layer, String> {
+    let known = layer_ids(project);
+    project
+        .layers
+        .iter_mut()
+        .find(|l| l.id == id)
+        .ok_or_else(|| {
+            format!(
+                "layer: unknown layer: {}; the layers are {known}",
+                model::clip(id)
+            )
+        })
+}
+
+pub(crate) fn layer_ids(project: &Project) -> String {
+    model::names(project.layers.iter().map(|l| l.id.as_str()))
+}
+
+/// The params `set` takes, by group: what each `set` error lists.
+pub(crate) const SET_LAYER: [&str; 8] = [
+    "gain",
+    "pan",
+    "width",
+    "bass_mono_hz",
+    "tone",
+    "space",
+    "mute",
+    "voice",
+];
+pub(crate) const SET_SYNTH: [&str; 10] = [
+    "lfo_hz",
+    "lfo_depth",
+    "lfo_target",
+    "lfo_wave",
+    "detune_cents",
+    "drive",
+    "attack_ms",
+    "release_ms",
+    "thickness",
+    "pwm",
+];
+pub(crate) const SET_DRUM: [&str; 6] = [
+    "noise",
+    "strike",
+    "damping",
+    "decay_ms",
+    "tune_semitones",
+    "body",
+];
+
+impl Edit {
+    fn checked(self, project: &mut Project) -> Result<(), String> {
+        let before = project
+            .memory
+            .as_ref()
+            .is_some_and(|m| !m.locks.is_empty())
+            .then(|| project.clone());
+        let unlock = match &self {
+            Self::Unlock { id } => Some(id.clone()),
+            _ => None,
+        };
+        self.apply_to(project)?;
+        if memory::empty(&project.memory) {
+            project.memory = None;
+        }
+        project.validate()?;
+        if let Some(before) = before {
+            memory::check_locks(&before, project, unlock.as_deref())?;
+        }
+        Ok(())
+    }
+
+    fn apply_to(self, project: &mut Project) -> Result<(), String> {
+        match self {
+            Self::Set {
+                layer,
+                param,
+                value,
+            } => {
+                let layer = target(project, &layer)?;
+                let voice = layer.voice.clone();
+                let shown = model::clip(&param);
+                let got = &value;
+                let number = || {
+                    value.as_f64().ok_or_else(|| {
+                        format!(
+                            "value: {shown} expected number, got {}",
+                            crate::schema::kind(got)
+                        )
+                    })
+                };
+                let patch = layer.synth.as_mut().ok_or_else(|| {
+                    format!(
+                        "param: {shown} expected a poly, round or velvet voice; this layer's voice is {voice}"
+                    )
+                });
+                let drum = layer.drum.as_mut().ok_or_else(|| {
+                    format!(
+                        "param: {shown} expected a thump, rim or tick voice; this layer's voice is {voice}"
+                    )
+                });
+                let choice = |allowed: &str| {
+                    format!(
+                        "value: {shown} expected {allowed}, got {}",
+                        crate::schema::kind(got)
+                    )
+                };
+                let words = |values: &[&str]| format!("a string, one of {}", values.join(", "));
+                match param.as_str() {
+                    "gain" => layer.gain = number()?,
+                    "pan" => layer.pan = number()?,
+                    "width" => layer.width = number()?,
+                    "bass_mono_hz" => layer.bass_mono_hz = number()?,
+                    "tone" => layer.tone = number()?,
+                    "space" => layer.space = number()?,
+                    "mute" => {
+                        layer.mute = value
+                            .as_bool()
+                            .ok_or_else(|| choice("boolean (true or false)"))?
+                    }
+                    "voice" => {
+                        let voice = value.as_str().ok_or_else(|| {
+                            choice(&format!("voice name: {}", words(&model::VOICES)))
+                        })?;
+                        if voice != layer.voice {
+                            layer.voice = voice.into();
+                            layer.synth = Synth::for_voice(voice);
+                            layer.drum = Drum::for_voice(voice);
+                        }
+                    }
+                    "lfo_hz" => patch?.lfo_hz = number()?,
+                    "lfo_depth" => patch?.lfo_depth = number()?,
+                    "lfo_target" => {
+                        let patch = patch?;
+                        patch.lfo_target = serde_json::from_value(value.clone())
+                            .map_err(|_| choice(&words(&model::TARGETS)))?
+                    }
+                    "lfo_wave" => {
+                        let patch = patch?;
+                        patch.lfo_wave = serde_json::from_value(value.clone())
+                            .map_err(|_| choice(&words(&model::WAVES)))?
+                    }
+                    "detune_cents" => patch?.detune_cents = number()?,
+                    "drive" => patch?.drive = number()?,
+                    "attack_ms" => patch?.attack_ms = number()?,
+                    "release_ms" => patch?.release_ms = number()?,
+                    "thickness" => patch?.thickness = Some(number()?),
+                    "pwm" => patch?.pwm = Some(number()?),
+                    "noise" => drum?.noise = number()?,
+                    "strike" => drum?.strike = number()?,
+                    "damping" => drum?.damping = number()?,
+                    "decay_ms" => drum?.decay_ms = number()?,
+                    "tune_semitones" => drum?.tune_semitones = number()?,
+                    "body" => drum?.body = number()?,
+                    _ => {
+                        // A note's fields are not layer settings: point at
+                        // the op that changes them.
+                        let hint = match param.as_str() {
+                            "vel" | "velocity" => {
+                                ". A note's velocity is not a layer setting: use the velocity op ({\"op\":\"velocity\",\"layer\",\"start\",\"end\",\"delta\"}) or modify one note"
+                            }
+                            "key" | "pitch" | "note" | "beat" | "len" | "length" => {
+                                ". A note's key, beat and len are not layer settings: use the modify op ({\"op\":\"modify\",\"layer\",\"index\",\"note\"}); the length op changes the score's length"
+                            }
+                            _ => "",
+                        };
+                        return Err(format!(
+                            "param: unknown parameter: {shown}; allowed: {}, {} (poly, round, velvet) and {} (thump, rim, tick){hint}",
+                            SET_LAYER.join(", "),
+                            SET_SYNTH.join(", "),
+                            SET_DRUM.join(", ")
+                        ));
+                    }
+                }
+            }
+            Self::Insert { layer, note } => target(project, &layer)?.notes.push(note),
+            Self::Modify { layer, index, note } => {
+                let layer = target(project, &layer)?;
+                let count = layer.notes.len();
+                *layer
+                    .notes
+                    .get_mut(index)
+                    .ok_or_else(|| unknown_index(index, count))? = note;
+            }
+            Self::Remove { layer, index } => {
+                let layer = target(project, &layer)?;
+                if index >= layer.notes.len() {
+                    return Err(unknown_index(index, layer.notes.len()));
+                }
+                layer.notes.remove(index);
+            }
+            Self::Automation { layer, points } => target(project, &layer)?.automation = points,
+            Self::Lane { layer, lane } => {
+                let layer = target(project, &layer)?;
+                if let Some(old) = layer.lanes.iter_mut().find(|v| v.param == lane.param) {
+                    *old = lane;
+                } else {
+                    layer.lanes.push(lane);
+                }
+            }
+            Self::RemoveLane { layer, param } => {
+                let layer = target(project, &layer)?;
+                let i = layer
+                    .lanes
+                    .iter()
+                    .position(|v| v.param == param)
+                    .ok_or_else(|| {
+                        let lanes: Vec<&str> = layer.lanes.iter().map(|l| l.param.id()).collect();
+                        format!(
+                            "param: unknown lane {}; this layer's lanes are [{}]",
+                            param.id(),
+                            lanes.join(", ")
+                        )
+                    })?;
+                layer.lanes.remove(i);
+            }
+            Self::Gesture { layer, gesture } => {
+                let layer = target(project, &layer)?;
+                if let Some(old) = layer.gestures.iter_mut().find(|v| v.id == gesture.id) {
+                    *old = gesture;
+                } else {
+                    layer.gestures.push(gesture);
+                }
+            }
+            Self::RemoveGesture { layer, id } => {
+                let layer = target(project, &layer)?;
+                let i = layer
+                    .gestures
+                    .iter()
+                    .position(|v| v.id == id)
+                    .ok_or_else(|| {
+                        format!(
+                            "id: unknown gesture {:?}; this layer's gestures are [{}]",
+                            model::clip(&id),
+                            model::names(layer.gestures.iter().map(|g| g.id.as_str()))
+                        )
+                    })?;
+                layer.gestures.remove(i);
+            }
+            Self::Performance { layer, performance } => {
+                target(project, &layer)?.performance =
+                    (performance != Performance::default()).then_some(performance);
+            }
+            Self::ClearPerformance { layer } => target(project, &layer)?.performance = None,
+            Self::Velocity {
+                layer,
+                start,
+                end,
+                delta,
+            } => {
+                if !(0. <= start && start < end && end <= project.beats) {
+                    return Err(format!(
+                        "start, end: expected 0 <= start < end <= project beats ({}), got start {start}, end {end}",
+                        project.beats
+                    ));
+                }
+                let mut found = false;
+                for (i, note) in target(project, &layer)?.notes.iter_mut().enumerate() {
+                    if (start..end).contains(&note.beat) {
+                        found = true;
+                        note.vel = note.vel.checked_add_signed(delta).ok_or_else(|| {
+                            format!(
+                                "delta: velocity outside 1..=127: notes[{i}] has vel {} and delta is {delta}",
+                                note.vel
+                            )
+                        })?;
+                    }
+                }
+                if !found {
+                    return Err(format!(
+                        "start, end: no onsets in velocity window [{start}, {end}) on layer {layer}"
+                    ));
+                }
+            }
+            Self::Tempo { bpm } => project.bpm = bpm,
+            Self::Section { section } => project.memory.get_or_insert_default().section(section),
+            Self::RemoveSection { id } => {
+                let sections = &mut project.memory.get_or_insert_default().sections;
+                let index = sections.iter().position(|s| s.id == id).ok_or_else(|| {
+                    format!(
+                        "id: unknown section {:?}; the sections are [{}]",
+                        model::clip(&id),
+                        ids(sections.iter().map(|s| s.id.as_str()))
+                    )
+                })?;
+                sections.remove(index);
+            }
+            Self::Capture {
+                id,
+                layer,
+                start,
+                end,
+            } => memory::capture(project, id, &layer, start, end)?,
+            Self::Replay(replay) => replay.apply(project)?,
+            Self::RemoveMotif { id } => {
+                let motifs = &mut project.memory.get_or_insert_default().motifs;
+                let index = motifs.iter().position(|m| m.id == id).ok_or_else(|| {
+                    format!(
+                        "id: unknown motif {:?}; the motifs are [{}]",
+                        model::clip(&id),
+                        ids(motifs.iter().map(|m| m.id.as_str()))
+                    )
+                })?;
+                motifs.remove(index);
+            }
+            Self::Lock { lock } => project.memory.get_or_insert_default().locks.push(lock),
+            Self::Unlock { id } => {
+                let locks = &mut project.memory.get_or_insert_default().locks;
+                let index = locks.iter().position(|l| l.id == id).ok_or_else(|| {
+                    format!(
+                        "id: unknown lock {:?}; the locks are [{}]",
+                        model::clip(&id),
+                        ids(locks.iter().map(|l| l.id.as_str()))
+                    )
+                })?;
+                locks.remove(index);
+            }
+            Self::Preferences { preferences } => {
+                project.memory.get_or_insert_default().preferences = Some(preferences)
+            }
+            Self::ResetPreferences {} => project.memory.get_or_insert_default().preferences = None,
+            Self::Pattern { pattern } => crate::pattern::apply(project, pattern)?,
+            Self::AddLayer(spec) => {
+                unlocked(project, "add a layer", "requires the same layers")?;
+                if let Some(i) = project.layers.iter().position(|l| l.id == spec.id) {
+                    return Err(format!(
+                        "id: invalid or duplicate layer id: {:?} is already used by layers[{i}]; choose a new id",
+                        spec.id
+                    ));
+                }
+                if project.layers.len() >= model::MAX_LAYERS {
+                    return Err(format!(
+                        "expected 1..={} layers: this project already has {}; remove one first",
+                        model::MAX_LAYERS,
+                        project.layers.len()
+                    ));
+                }
+                project.layers.push(spec.layer()?);
+            }
+            Self::RemoveLayer { layer } => {
+                target(project, &layer)?;
+                // Before validation, which would blame the lock's own layer.
+                // Sections and motifs name no layer, so they stay as they are.
+                unlocked(
+                    project,
+                    &format!("remove layer {layer}"),
+                    "requires the same layers",
+                )?;
+                if project.layers.len() == 1 {
+                    return Err(format!(
+                        "layer: cannot remove {layer}, the only layer: a project needs at least one; add_layer another first"
+                    ));
+                }
+                project.layers.retain(|l| l.id != layer);
+            }
+            Self::Length { beats } => {
+                unlocked(
+                    project,
+                    "change the length",
+                    "protects tempo, length and seed",
+                )?;
+                project.beats = beats
+            }
+        }
+        Ok(())
+    }
+}
+
+fn ids<'a>(items: impl Iterator<Item = &'a str>) -> String {
+    model::names(items)
+}
+
+/// Any lock keeps the set of layers, the length, the tempo and the seed.
+fn unlocked(project: &Project, what: &str, rule: &str) -> Result<(), String> {
+    match project.memory.as_ref().and_then(|m| m.locks.first()) {
+        None => Ok(()),
+        Some(lock) => {
+            let scope = match &lock.layer {
+                Some(layer) => format!(
+                    "a {} lock on layer {layer}",
+                    memory::KINDS[lock.kind as usize]
+                ),
+                None => format!(
+                    "a {} lock on every layer",
+                    memory::KINDS[lock.kind as usize]
+                ),
+            };
+            Err(format!(
+                "cannot {what}: lock {} {rule} ({scope}; any lock keeps the layers, length, tempo and seed); {}",
+                lock.id,
+                memory::remedy(&lock.id)
+            ))
+        }
+    }
+}
+
+fn unknown_index(index: usize, count: usize) -> String {
+    if count == 0 {
+        format!("index: unknown note index {index}: the layer has no notes")
+    } else {
+        format!(
+            "index: unknown note index {index}: the layer has {count} notes, indexes 0..={}",
+            count - 1
+        )
+    }
+}

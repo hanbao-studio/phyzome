@@ -1,0 +1,2139 @@
+{
+  "commands": [
+    "--version",
+    "help",
+    "skill",
+    "guide",
+    "licences",
+    "params",
+    "musician",
+    "schema",
+    "new",
+    "recipes",
+    "diagnose",
+    "suggest",
+    "preview",
+    "audition",
+    "fit",
+    "cues",
+    "deliver",
+    "inspect",
+    "diff",
+    "edit",
+    "undo",
+    "redo",
+    "take",
+    "render",
+    "midi",
+    "import",
+    "cache"
+  ],
+  "errors": {
+    "a missing file": {
+      "exit": 1,
+      "keys": {
+        "error": "string",
+        "ok": "boolean",
+        "version": "string"
+      }
+    },
+    "a refused request": {
+      "exit": 1,
+      "keys": {
+        "error": "string",
+        "ok": "boolean",
+        "version": "string"
+      }
+    },
+    "a skill target without a home": {
+      "exit": 1,
+      "keys": {
+        "error": "string",
+        "ok": "boolean",
+        "version": "string"
+      }
+    },
+    "an unknown schema name": {
+      "exit": 1,
+      "keys": {
+        "error": "string",
+        "ok": "boolean",
+        "version": "string"
+      }
+    },
+    "an unknown topic": {
+      "exit": 1,
+      "keys": {
+        "error": "string",
+        "ok": "boolean",
+        "version": "string"
+      }
+    },
+    "help with an argument": {
+      "exit": 1,
+      "keys": {
+        "error": "string",
+        "help": "string",
+        "ok": "boolean",
+        "usage": "string",
+        "version": "string"
+      }
+    },
+    "no command": {
+      "exit": 1,
+      "keys": {
+        "error": "string",
+        "help": "string",
+        "ok": "boolean",
+        "usage": "string",
+        "version": "string"
+      }
+    },
+    "unknown command": {
+      "exit": 1,
+      "keys": {
+        "error": "string",
+        "help": "string",
+        "ok": "boolean",
+        "usage": "string",
+        "version": "string"
+      }
+    },
+    "wrong arguments": {
+      "exit": 1,
+      "keys": {
+        "error": "string",
+        "help": "string",
+        "ok": "boolean",
+        "usage": "string",
+        "version": "string"
+      }
+    }
+  },
+  "outputs": {
+    "--version | --version | #0": {
+      "exit": 0,
+      "keys": {
+        "command": "string",
+        "ok": "boolean",
+        "version": "string"
+      },
+      "stdout": "json"
+    },
+    "audition FILE OUT.wav JSON | audition a.wav | #0": {
+      "exit": 0,
+      "keys": {
+        "command": "string",
+        "common_trim_db": "number",
+        "end": "number",
+        "end_frame": "number",
+        "frames": "number",
+        "includes_tail": "boolean",
+        "layer_peaks_dbfs": "null",
+        "layers": {
+          "[]": "string"
+        },
+        "ok": "boolean",
+        "print_frames": "number",
+        "reused": {
+          "[]": "string"
+        },
+        "seconds": "number",
+        "silent": {
+          "[]": "empty"
+        },
+        "start": "number",
+        "start_frame": "number",
+        "synthesized": {
+          "[]": "empty"
+        },
+        "version": "string"
+      },
+      "stdout": "json"
+    },
+    "audition FILE OUT.wav JSON | audition solo.wav | #1": {
+      "exit": 0,
+      "keys": {
+        "command": "string",
+        "common_trim_db": "number",
+        "end": "number",
+        "end_frame": "number",
+        "frames": "number",
+        "includes_tail": "boolean",
+        "layer_peaks_dbfs": {
+          "a": "number"
+        },
+        "layers": {
+          "[]": "string"
+        },
+        "ok": "boolean",
+        "print_frames": "number",
+        "reused": {
+          "[]": "string"
+        },
+        "seconds": "number",
+        "silent": {
+          "[]": "empty"
+        },
+        "start": "number",
+        "start_frame": "number",
+        "synthesized": {
+          "[]": "empty"
+        },
+        "version": "string"
+      },
+      "stdout": "json"
+    },
+    "cache status|clear | cache clear | #1": {
+      "exit": 0,
+      "keys": {
+        "bytes_freed": "number",
+        "command": "string",
+        "dir": "string",
+        "ok": "boolean",
+        "removed": "number",
+        "version": "string"
+      },
+      "stdout": "json"
+    },
+    "cache status|clear | cache status | #0": {
+      "exit": 0,
+      "keys": {
+        "bytes": "number",
+        "command": "string",
+        "dir": "string",
+        "engine": "string",
+        "engine_build": "string",
+        "engine_inputs": {
+          "[]": {
+            "digest": "string",
+            "name": "string",
+            "value?": "string"
+          }
+        },
+        "entries": "number",
+        "entry_bytes": "number",
+        "exists": "boolean",
+        "max_bytes": "number",
+        "mode": "string",
+        "ok": "boolean",
+        "real_dir": "string",
+        "reason": "null",
+        "temp_files": "number",
+        "usable": "boolean",
+        "version": "string"
+      },
+      "stdout": "json"
+    },
+    "cues FILE [JSON] | cues | #0": {
+      "exit": 0,
+      "keys": {
+        "bars": {
+          "[]": {
+            "bar": "number",
+            "beat": "number",
+            "beat_in_bar": "number",
+            "frame": "number",
+            "seconds": "number"
+          }
+        },
+        "beats": {
+          "[]": {
+            "bar": "number",
+            "beat": "number",
+            "beat_in_bar": "number",
+            "frame": "number",
+            "seconds": "number"
+          }
+        },
+        "beats_per_bar": "number",
+        "bpm": "number",
+        "command": "string",
+        "frames_per_beat": "number",
+        "layers": {
+          "[]": {
+            "audible": "boolean",
+            "id": "string",
+            "notes": {
+              "[]": {
+                "bar": "number",
+                "beat": "number",
+                "beat_in_bar": "number",
+                "end_frame": "number",
+                "end_seconds": "number",
+                "frame": "number",
+                "index": "number",
+                "key": "number",
+                "len": "number",
+                "seconds": "number",
+                "vel": "number"
+              }
+            },
+            "voice": "string"
+          }
+        },
+        "ok": "boolean",
+        "print": {
+          "frames": "number",
+          "seconds": "number",
+          "tail_seconds": "number"
+        },
+        "rate": "number",
+        "score": {
+          "beats": "number",
+          "frames": "number",
+          "seconds": "number"
+        },
+        "sections": {
+          "[]": "empty"
+        },
+        "version": "string"
+      },
+      "stdout": "json"
+    },
+    "cues FILE [JSON] | cues | #1": {
+      "exit": 0,
+      "keys": {
+        "bars": {
+          "[]": {
+            "bar": "number",
+            "beat": "number",
+            "beat_in_bar": "number",
+            "frame": "number",
+            "seconds": "number"
+          }
+        },
+        "beats": {
+          "[]": {
+            "bar": "number",
+            "beat": "number",
+            "beat_in_bar": "number",
+            "frame": "number",
+            "seconds": "number"
+          }
+        },
+        "beats_per_bar": "number",
+        "bpm": "number",
+        "command": "string",
+        "frames_per_beat": "number",
+        "layers": {
+          "[]": {
+            "audible": "boolean",
+            "id": "string",
+            "notes": {
+              "[]": {
+                "bar": "number",
+                "beat": "number",
+                "beat_in_bar": "number",
+                "end_frame": "number",
+                "end_seconds": "number",
+                "frame": "number",
+                "index": "number",
+                "key": "number",
+                "len": "number",
+                "seconds": "number",
+                "vel": "number"
+              }
+            },
+            "voice": "string"
+          }
+        },
+        "ok": "boolean",
+        "print": {
+          "frames": "number",
+          "seconds": "number",
+          "tail_seconds": "number"
+        },
+        "rate": "number",
+        "score": {
+          "beats": "number",
+          "frames": "number",
+          "seconds": "number"
+        },
+        "sections": {
+          "[]": "empty"
+        },
+        "version": "string"
+      },
+      "stdout": "json"
+    },
+    "deliver FILE OUT.wav JSON | deliver d.wav | #0": {
+      "exit": 0,
+      "keys": {
+        "before_gain": {
+          "integrated_lufs": "number",
+          "sample_peak_dbfs": "number"
+        },
+        "ceiling_dbfs": "null",
+        "command": "string",
+        "common_trim_db": "number",
+        "dither": "boolean",
+        "ending": {
+          "cut_frames": "number",
+          "ends_at_zero": "boolean",
+          "fade_frames": "number",
+          "fade_seconds": "number",
+          "kind": "string",
+          "last_100ms_peak_dbfs": "number",
+          "last_second_peak_dbfs": "number",
+          "padded_frames": "number",
+          "print_tail_audible": "boolean",
+          "print_tail_in_file": "boolean"
+        },
+        "file_seconds": "number",
+        "frames": "number",
+        "gain": "number",
+        "gain_db": "number",
+        "integrated_lufs": "number",
+        "markers": {
+          "[]": "empty"
+        },
+        "ok": "boolean",
+        "print_frames": "number",
+        "requantized": "boolean",
+        "reused": {
+          "[]": "string"
+        },
+        "sample_peak_dbfs": "number",
+        "score_frames": "number",
+        "seconds": "number",
+        "silent": {
+          "[]": "empty"
+        },
+        "synthesized": {
+          "[]": "empty"
+        },
+        "target_lufs": "null",
+        "version": "string"
+      },
+      "stdout": "json"
+    },
+    "deliver FILE OUT.wav JSON | deliver marked.wav | #1": {
+      "exit": 0,
+      "keys": {
+        "before_gain": {
+          "integrated_lufs": "number",
+          "sample_peak_dbfs": "number"
+        },
+        "ceiling_dbfs": "null",
+        "command": "string",
+        "common_trim_db": "number",
+        "dither": "boolean",
+        "ending": {
+          "cut_frames": "number",
+          "ends_at_zero": "boolean",
+          "fade_frames": "number",
+          "fade_seconds": "number",
+          "kind": "string",
+          "last_100ms_peak_dbfs": "null",
+          "last_second_peak_dbfs": "number",
+          "padded_frames": "number",
+          "print_tail_audible": "boolean",
+          "print_tail_in_file": "boolean"
+        },
+        "file_seconds": "number",
+        "frames": "number",
+        "gain": "number",
+        "gain_db": "number",
+        "integrated_lufs": "number",
+        "markers": {
+          "[]": {
+            "at": "number",
+            "check": "string",
+            "error_frames": "number",
+            "error_ms": "number",
+            "grid": {
+              "bar": "number",
+              "beat": "number",
+              "error_frames": "number",
+              "error_ms": "number",
+              "frame": "number",
+              "score_beat": "number",
+              "seconds": "number"
+            },
+            "id": "string",
+            "land": "string",
+            "layers_at_marker": {
+              "[]": {
+                "error_frames": "number",
+                "error_ms": "number",
+                "gain": "number",
+                "keys": {
+                  "[]": "number"
+                },
+                "layer": "string",
+                "max_vel": "number",
+                "notes": "number",
+                "voice": "string"
+              }
+            },
+            "note": {
+              "beat": "number",
+              "error_frames": "number",
+              "error_ms": "number",
+              "frame": "number",
+              "index": "number",
+              "key": "number",
+              "layer": "string",
+              "len": "number",
+              "seconds": "number",
+              "vel": "number"
+            },
+            "pass": "boolean",
+            "reason": "null",
+            "tolerance_ms": "number"
+          }
+        },
+        "ok": "boolean",
+        "print_frames": "number",
+        "requantized": "boolean",
+        "reused": {
+          "[]": "string"
+        },
+        "sample_peak_dbfs": "number",
+        "score_frames": "number",
+        "seconds": "number",
+        "silent": {
+          "[]": "empty"
+        },
+        "synthesized": {
+          "[]": "empty"
+        },
+        "target_lufs": "null",
+        "version": "string"
+      },
+      "stdout": "json"
+    },
+    "diagnose FILE [MIX.wav] | diagnose print/mix.wav | #1": {
+      "exit": 0,
+      "keys": {
+        "advice": {
+          "check_adjacent_pitches": "string",
+          "check_mono": "string",
+          "level_step_down": "string",
+          "pulse_energy_dip": "string",
+          "silent_with_gates": "string"
+        },
+        "audio_alignment": "string",
+        "bands": {
+          "edges_hz": {
+            "[]": "number"
+          },
+          "filter": "string",
+          "legacy": "string",
+          "level": "string",
+          "names": {
+            "[]": "string"
+          },
+          "score_dbfs": {
+            "1500_5000": "number",
+            "150_500": "number",
+            "500_1500": "number",
+            "above_5000": "number",
+            "below_150": "number"
+          }
+        },
+        "bpm": "number",
+        "command": "string",
+        "loudness": {
+          "blocks": "number",
+          "blocks_gated": "number",
+          "integrated_lufs": "number",
+          "sample_peak_dbfs": "number"
+        },
+        "ok": "boolean",
+        "returns": {
+          "matches": {
+            "[]": "empty"
+          },
+          "truncated": "boolean"
+        },
+        "review_guide": {
+          "check_adjacent_pitches": "string",
+          "check_mono": "string",
+          "level_step_down": "string",
+          "pulse_energy_dip": "string",
+          "silent_with_gates": "string"
+        },
+        "revision": "string",
+        "scope": "string",
+        "score_frames": "number",
+        "version": "string",
+        "window_s": "number",
+        "windows": {
+          "[]": {
+            "audio": {
+              "balance": "number",
+              "bands_dbfs": {
+                "1500_5000": "number",
+                "150_500": "number",
+                "500_1500": "number",
+                "above_5000": "number",
+                "below_150": "number"
+              },
+              "correlation": "number",
+              "fold_power_ratio": "number",
+              "high_dbfs": "number",
+              "high_to_full_db": "number",
+              "low_dbfs": "number",
+              "low_side_fraction": "number",
+              "peak_dbfs": "number",
+              "rms_dbfs": "number",
+              "rms_l_dbfs": "number",
+              "rms_r_dbfs": "number"
+            },
+            "end_beat": "number",
+            "end_s": "number",
+            "gate_coverage": "number",
+            "harmony": {
+              "carried_count": "number",
+              "carried_examples": {
+                "[]": "empty"
+              },
+              "class_changes": "number",
+              "common_at_boundary": {
+                "[]": "empty"
+              },
+              "entry_classes": {
+                "[]": "number"
+              },
+              "entry_lowest_key": "number",
+              "exit_classes": {
+                "[]": "number"
+              },
+              "pedal_candidate": "null",
+              "possible_semitone_clashes": {
+                "[]": "empty"
+              },
+              "reading": "string",
+              "thirds_above_lowest": "string"
+            },
+            "held": "number",
+            "layers_losing_attacks": {
+              "[]": "empty"
+            },
+            "longest_rest_beats": "null",
+            "pulse_drop": "boolean",
+            "review": {
+              "[]": "empty"
+            },
+            "rms_delta_db": "null",
+            "sections": {
+              "[]": "empty"
+            },
+            "start_beat": "number",
+            "start_s": "number",
+            "starts": "number",
+            "starts_by_layer": {
+              "kick": "number",
+              "pad": "number"
+            },
+            "starts_per_second": "number",
+            "state": "string"
+          }
+        }
+      },
+      "stdout": "json"
+    },
+    "diagnose FILE [MIX.wav] | diagnose quiet/mix.wav | #2": {
+      "exit": 0,
+      "keys": {
+        "advice": {
+          "check_adjacent_pitches": "string",
+          "check_mono": "string",
+          "level_step_down": "string",
+          "pulse_energy_dip": "string",
+          "silent_with_gates": "string"
+        },
+        "audio_alignment": "string",
+        "bands": {
+          "edges_hz": {
+            "[]": "number"
+          },
+          "filter": "string",
+          "legacy": "string",
+          "level": "string",
+          "names": {
+            "[]": "string"
+          },
+          "score_dbfs": {
+            "1500_5000": "number",
+            "150_500": "number",
+            "500_1500": "number",
+            "above_5000": "number",
+            "below_150": "number"
+          }
+        },
+        "bpm": "number",
+        "command": "string",
+        "loudness": {
+          "blocks": "number",
+          "blocks_gated": "number",
+          "integrated_lufs": "number",
+          "sample_peak_dbfs": "number"
+        },
+        "ok": "boolean",
+        "returns": {
+          "matches": {
+            "[]": "empty"
+          },
+          "truncated": "boolean"
+        },
+        "review_guide": {
+          "check_adjacent_pitches": "string",
+          "check_mono": "string",
+          "level_step_down": "string",
+          "pulse_energy_dip": "string",
+          "silent_with_gates": "string"
+        },
+        "revision": "string",
+        "scope": "string",
+        "score_frames": "number",
+        "version": "string",
+        "window_s": "number",
+        "windows": {
+          "[]": {
+            "audio": {
+              "balance": "null|number",
+              "bands_dbfs": {
+                "1500_5000": "null|number",
+                "150_500": "null|number",
+                "500_1500": "null|number",
+                "above_5000": "null|number",
+                "below_150": "null|number"
+              },
+              "correlation": "null|number",
+              "fold_power_ratio": "null|number",
+              "high_dbfs": "null|number",
+              "high_to_full_db": "null|number",
+              "low_dbfs": "null|number",
+              "low_side_fraction": "null|number",
+              "peak_dbfs": "null|number",
+              "rms_dbfs": "null|number",
+              "rms_l_dbfs": "null|number",
+              "rms_r_dbfs": "null|number"
+            },
+            "end_beat": "number",
+            "end_s": "number",
+            "gate_coverage": "number",
+            "harmony": {
+              "carried_count": "number",
+              "carried_examples": {
+                "[]": "empty"
+              },
+              "class_changes": "number",
+              "common_at_boundary": {
+                "[]": "empty"
+              },
+              "entry_classes": {
+                "[]": "empty|number"
+              },
+              "entry_lowest_key": "null|number",
+              "exit_classes": {
+                "[]": "empty"
+              },
+              "pedal_candidate": "null",
+              "possible_semitone_clashes": {
+                "[]": "empty"
+              },
+              "reading": "string",
+              "thirds_above_lowest": "null|string"
+            },
+            "held": "number",
+            "layers_losing_attacks": {
+              "[]": "empty"
+            },
+            "longest_rest_beats": {
+              "[]": "number"
+            },
+            "pulse_drop": "boolean",
+            "review": {
+              "[]": "empty|string"
+            },
+            "rms_delta_db": "null",
+            "sections": {
+              "[]": "empty"
+            },
+            "start_beat": "number",
+            "start_s": "number",
+            "starts": "number",
+            "starts_by_layer": {
+              "pad": "number"
+            },
+            "starts_per_second": "number",
+            "state": "string"
+          }
+        }
+      },
+      "stdout": "json"
+    },
+    "diagnose FILE [MIX.wav] | diagnose | #0": {
+      "exit": 0,
+      "keys": {
+        "advice": {
+          "check_adjacent_pitches": "string",
+          "check_mono": "string",
+          "level_step_down": "string",
+          "pulse_energy_dip": "string",
+          "silent_with_gates": "string"
+        },
+        "audio_alignment": "null",
+        "bands": "null",
+        "bpm": "number",
+        "command": "string",
+        "loudness": "null",
+        "ok": "boolean",
+        "returns": {
+          "matches": {
+            "[]": "empty"
+          },
+          "truncated": "boolean"
+        },
+        "review_guide": {
+          "check_adjacent_pitches": "string",
+          "check_mono": "string",
+          "level_step_down": "string",
+          "pulse_energy_dip": "string",
+          "silent_with_gates": "string"
+        },
+        "revision": "string",
+        "scope": "string",
+        "score_frames": "number",
+        "version": "string",
+        "window_s": "number",
+        "windows": {
+          "[]": {
+            "audio": "null",
+            "end_beat": "number",
+            "end_s": "number",
+            "gate_coverage": "number",
+            "harmony": {
+              "carried_count": "number",
+              "carried_examples": {
+                "[]": "empty"
+              },
+              "class_changes": "number",
+              "common_at_boundary": {
+                "[]": "empty"
+              },
+              "entry_classes": {
+                "[]": "number"
+              },
+              "entry_lowest_key": "number",
+              "exit_classes": {
+                "[]": "number"
+              },
+              "pedal_candidate": "null",
+              "possible_semitone_clashes": {
+                "[]": "empty"
+              },
+              "reading": "string",
+              "thirds_above_lowest": "string"
+            },
+            "held": "number",
+            "layers_losing_attacks": {
+              "[]": "empty"
+            },
+            "longest_rest_beats": "null",
+            "pulse_drop": "boolean",
+            "review": {
+              "[]": "empty"
+            },
+            "rms_delta_db": "null",
+            "sections": {
+              "[]": "empty"
+            },
+            "start_beat": "number",
+            "start_s": "number",
+            "starts": "number",
+            "starts_by_layer": {
+              "kick": "number",
+              "pad": "number"
+            },
+            "starts_per_second": "number",
+            "state": "string"
+          }
+        }
+      },
+      "stdout": "json"
+    },
+    "diff FILE JSON | diff | #0": {
+      "exit": 0,
+      "keys": {
+        "changed": "boolean",
+        "changes": {
+          "[]": {
+            "after": "number",
+            "before": "number",
+            "path": "string"
+          }
+        },
+        "command": "string",
+        "file": "string",
+        "ok": "boolean",
+        "revision": "string",
+        "version": "string"
+      },
+      "stdout": "json"
+    },
+    "edit FILE JSON [--if-match HASH] | edit | #0": {
+      "exit": 0,
+      "keys": {
+        "changed": "boolean",
+        "command": "string",
+        "file": "string",
+        "layers_added": {
+          "[]": "empty"
+        },
+        "layers_changed": {
+          "[]": "string"
+        },
+        "layers_removed": {
+          "[]": "empty"
+        },
+        "ok": "boolean",
+        "revision": "string",
+        "version": "string"
+      },
+      "stdout": "json"
+    },
+    "edit FILE JSON [--if-match HASH] | edit | #1": {
+      "exit": 0,
+      "keys": {
+        "changed": "boolean",
+        "command": "string",
+        "file": "string",
+        "layers_added": {
+          "[]": "empty"
+        },
+        "layers_changed": {
+          "[]": "string"
+        },
+        "layers_removed": {
+          "[]": "empty"
+        },
+        "ok": "boolean",
+        "revision": "string",
+        "version": "string"
+      },
+      "stdout": "json"
+    },
+    "edit FILE JSON [--if-match HASH] | edit | #2": {
+      "exit": 0,
+      "keys": {
+        "changed": "boolean",
+        "command": "string",
+        "file": "string",
+        "layers_added": {
+          "[]": "empty"
+        },
+        "layers_changed": {
+          "[]": "string"
+        },
+        "layers_removed": {
+          "[]": "empty"
+        },
+        "ok": "boolean",
+        "revision": "string",
+        "version": "string"
+      },
+      "stdout": "json"
+    },
+    "edit FILE JSON [--if-match HASH] | edit | #3": {
+      "exit": 0,
+      "keys": {
+        "changed": "boolean",
+        "command": "string",
+        "file": "string",
+        "layers_added": {
+          "[]": "empty"
+        },
+        "layers_changed": {
+          "[]": "string"
+        },
+        "layers_removed": {
+          "[]": "empty"
+        },
+        "ok": "boolean",
+        "revision": "string",
+        "version": "string"
+      },
+      "stdout": "json"
+    },
+    "fit FILE JSON | fit | #0": {
+      "exit": 0,
+      "keys": {
+        "bpm": "number",
+        "checks": {
+          "[]": {
+            "at?": "number",
+            "before_gain?": {
+              "integrated_lufs": "number",
+              "sample_peak_dbfs": "number"
+            },
+            "ceiling_dbfs?": "null",
+            "check": "string",
+            "ending?": {
+              "cut_frames": "number",
+              "ends_at_zero": "boolean",
+              "fade_frames": "number",
+              "fade_seconds": "number",
+              "kind": "string",
+              "last_100ms_peak_dbfs": "number",
+              "last_second_peak_dbfs": "number",
+              "padded_frames": "number",
+              "print_tail_audible": "boolean",
+              "print_tail_in_file": "boolean"
+            },
+            "error_frames?": "number",
+            "error_ms?": "number",
+            "frames?": "number",
+            "gain?": "number",
+            "gain_db?": "number",
+            "grid?": {
+              "bar": "number",
+              "beat": "number",
+              "error_frames": "number",
+              "error_ms": "number",
+              "frame": "number",
+              "score_beat": "number",
+              "seconds": "number"
+            },
+            "id?": "string",
+            "integrated_lufs?": "number",
+            "land?": "string",
+            "layers_at_marker?": {
+              "[]": {
+                "error_frames": "number",
+                "error_ms": "number",
+                "gain": "number",
+                "keys": {
+                  "[]": "number"
+                },
+                "layer": "string",
+                "max_vel": "number",
+                "notes": "number",
+                "voice": "string"
+              }
+            },
+            "loudest_layers?": {
+              "[]": {
+                "layer": "string",
+                "peak_dbfs": "number"
+              }
+            },
+            "max_target_ceiling_dbfs?": "number",
+            "max_target_lufs?": "number",
+            "note?": {
+              "beat": "number",
+              "error_frames": "number",
+              "error_ms": "number",
+              "frame": "number",
+              "index": "number",
+              "key": "number",
+              "layer": "string",
+              "len": "number",
+              "seconds": "number",
+              "vel": "number"
+            },
+            "pass": "boolean",
+            "print_frames?": "number",
+            "reason?": "null",
+            "requantized?": "boolean",
+            "sample_peak_dbfs?": "number",
+            "score_covers_target?": "boolean",
+            "score_frames?": "number",
+            "target_lufs?": "null",
+            "tolerance_ms?": "number"
+          }
+        },
+        "command": "string",
+        "common_trim_db": "number",
+        "frames": "number",
+        "frames_per_beat": "number",
+        "ok": "boolean",
+        "pass": "boolean",
+        "reused": {
+          "[]": "string"
+        },
+        "seconds": "number",
+        "silent": {
+          "[]": "empty"
+        },
+        "synthesized": {
+          "[]": "empty"
+        },
+        "tolerance_ms": "number",
+        "version": "string"
+      },
+      "stdout": "json"
+    },
+    "fit JSON | fit | #0": {
+      "exit": 0,
+      "keys": {
+        "all_land": "boolean",
+        "beats_per_bar": "number",
+        "candidates": {
+          "[]": {
+            "bars": "number",
+            "beats_per_bar": "number",
+            "bpm": "number",
+            "ending_seconds": "number",
+            "frames_per_beat": "number",
+            "markers": {
+              "[]": {
+                "at": "number",
+                "bar": "number",
+                "beat": "number",
+                "error_frames": "number",
+                "error_ms": "number",
+                "frame": "number",
+                "id": "string",
+                "in_print": "boolean",
+                "in_score": "boolean",
+                "lands": "boolean",
+                "reason": "null",
+                "score_beat": "number",
+                "seconds": "number",
+                "within": "boolean"
+              }
+            },
+            "misses": {
+              "[]": "empty"
+            },
+            "print_covers_target": "boolean",
+            "print_seconds": "number",
+            "rank": "number",
+            "score_beats": "number",
+            "score_frames": "number",
+            "score_seconds": "number",
+            "worst_error_ms": "number"
+          }
+        },
+        "command": "string",
+        "frames": "number",
+        "ok": "boolean",
+        "searched": {
+          "bpm_max": "number",
+          "bpm_min": "number",
+          "bpm_step": "number",
+          "tempos": "number"
+        },
+        "seconds": "number",
+        "subdivision": "number",
+        "tolerance_ms": "number",
+        "version": "string"
+      },
+      "stdout": "json"
+    },
+    "guide [TOPIC] | guide contract | #1": {
+      "exit": 0,
+      "stdout": "markdown"
+    },
+    "guide [TOPIC] | guide | #0": {
+      "exit": 0,
+      "keys": {
+        "command": "string",
+        "ok": "boolean",
+        "topics": {
+          "[]": {
+            "summary": "string",
+            "topic": "string",
+            "words": "number"
+          }
+        },
+        "usage": "string",
+        "version": "string"
+      },
+      "stdout": "json"
+    },
+    "help | help | #0": {
+      "exit": 0,
+      "keys": {
+        "command": "string",
+        "commands": {
+          "[]": "string"
+        },
+        "help": "string",
+        "ok": "boolean",
+        "usage": "string",
+        "version": "string"
+      },
+      "stdout": "json"
+    },
+    "import MIDI FILE | import song.mid | #0": {
+      "exit": 0,
+      "keys": {
+        "beats": "number",
+        "bpm": "number",
+        "command": "string",
+        "file": "string",
+        "layers": {
+          "[]": {
+            "id": "string",
+            "notes": "number",
+            "voice": "string"
+          }
+        },
+        "ok": "boolean",
+        "seconds": "number",
+        "seed": "number",
+        "title": "string",
+        "version": "string"
+      },
+      "stdout": "json"
+    },
+    "inspect FILE [--revision] | inspect --revision | #1": {
+      "exit": 0,
+      "keys": {
+        "command": "string",
+        "ok": "boolean",
+        "project": {
+          "beats": "number",
+          "bpm": "number",
+          "layers": {
+            "[]": {
+              "automation": {
+                "[]": "empty"
+              },
+              "drum?": {
+                "body": "number",
+                "damping": "number",
+                "decay_ms": "number",
+                "noise": "number",
+                "strike": "number",
+                "tune_semitones": "number"
+              },
+              "gain": "number",
+              "id": "string",
+              "mute": "boolean",
+              "notes": {
+                "[]": {
+                  "beat": "number",
+                  "key": "number",
+                  "len": "number",
+                  "vel": "number"
+                }
+              },
+              "pan": "number",
+              "space": "number",
+              "synth?": {
+                "attack_ms": "number",
+                "detune_cents": "number",
+                "drive": "number",
+                "lfo_depth": "number",
+                "lfo_hz": "number",
+                "lfo_target": "string",
+                "lfo_wave": "string",
+                "release_ms": "number"
+              },
+              "tone": "number",
+              "voice": "string"
+            }
+          },
+          "seed": "number",
+          "title": "string",
+          "version": "number"
+        },
+        "revision": "string",
+        "version": "string"
+      },
+      "stdout": "json"
+    },
+    "inspect FILE [--revision] | inspect | #0": {
+      "exit": 0,
+      "keys": {
+        "beats": "number",
+        "bpm": "number",
+        "layers": {
+          "[]": {
+            "automation": {
+              "[]": "empty"
+            },
+            "drum?": {
+              "body": "number",
+              "damping": "number",
+              "decay_ms": "number",
+              "noise": "number",
+              "strike": "number",
+              "tune_semitones": "number"
+            },
+            "gain": "number",
+            "id": "string",
+            "mute": "boolean",
+            "notes": {
+              "[]": {
+                "beat": "number",
+                "key": "number",
+                "len": "number",
+                "vel": "number"
+              }
+            },
+            "pan": "number",
+            "space": "number",
+            "synth?": {
+              "attack_ms": "number",
+              "detune_cents": "number",
+              "drive": "number",
+              "lfo_depth": "number",
+              "lfo_hz": "number",
+              "lfo_target": "string",
+              "lfo_wave": "string",
+              "release_ms": "number"
+            },
+            "tone": "number",
+            "voice": "string"
+          }
+        },
+        "seed": "number",
+        "title": "string",
+        "version": "number"
+      },
+      "stdout": "json"
+    },
+    "licences | licences | #0": {
+      "exit": 0,
+      "stdout": "markdown"
+    },
+    "midi FILE MIDI | midi song.mid | #0": {
+      "exit": 0,
+      "keys": {
+        "bytes": "number",
+        "command": "string",
+        "file": "string",
+        "format": "string",
+        "layers": {
+          "[]": "string"
+        },
+        "ok": "boolean",
+        "ppq": "number",
+        "tracks": "number",
+        "version": "string"
+      },
+      "stdout": "json"
+    },
+    "musician | musician | #0": {
+      "exit": 0,
+      "keys": {
+        "audition": "object",
+        "cache": "object",
+        "command": "string",
+        "deliver": "object",
+        "discovery": "object",
+        "memory": "object",
+        "ok": "boolean",
+        "pattern": "object",
+        "preview": "object",
+        "recipes": "object",
+        "takes": "object",
+        "timing": "object",
+        "version": "string"
+      },
+      "stdout": "json"
+    },
+    "new FILE JSON | new | #0": {
+      "exit": 0,
+      "keys": {
+        "bars": "number",
+        "beats": "number",
+        "beats_per_bar": "number",
+        "bpm": "number",
+        "command": "string",
+        "file": "string",
+        "frames": "number",
+        "layers": {
+          "[]": {
+            "gain": "number",
+            "id": "string",
+            "pan": "number",
+            "space": "number",
+            "tone": "number",
+            "voice": "string"
+          }
+        },
+        "ok": "boolean",
+        "revision": "string",
+        "seconds": "number",
+        "seed": "number",
+        "title": "string",
+        "version": "string"
+      },
+      "stdout": "json"
+    },
+    "new FILE JSON | new | #1": {
+      "exit": 0,
+      "keys": {
+        "bars": "number",
+        "beats": "number",
+        "beats_per_bar": "number",
+        "bpm": "number",
+        "command": "string",
+        "file": "string",
+        "frames": "number",
+        "layers": {
+          "[]": {
+            "gain": "number",
+            "id": "string",
+            "pan": "number",
+            "space": "number",
+            "tone": "number",
+            "voice": "string"
+          }
+        },
+        "ok": "boolean",
+        "revision": "string",
+        "seconds": "number",
+        "seed": "number",
+        "title": "string",
+        "version": "string"
+      },
+      "stdout": "json"
+    },
+    "new FILE JSON | new | #2": {
+      "exit": 0,
+      "keys": {
+        "bars": "number",
+        "beats": "number",
+        "beats_per_bar": "number",
+        "bpm": "number",
+        "command": "string",
+        "file": "string",
+        "frames": "number",
+        "layers": {
+          "[]": {
+            "gain": "number",
+            "id": "string",
+            "pan": "number",
+            "space": "number",
+            "tone": "number",
+            "voice": "string"
+          }
+        },
+        "ok": "boolean",
+        "revision": "string",
+        "seconds": "number",
+        "seed": "number",
+        "title": "string",
+        "version": "string"
+      },
+      "stdout": "json"
+    },
+    "params | params | #0": {
+      "exit": 0,
+      "keys": {
+        "about": "object",
+        "command": "string",
+        "curves": "array",
+        "limits": "object",
+        "ok": "boolean",
+        "params": "array",
+        "patch_defaults": "object",
+        "performance": "object",
+        "set": "object",
+        "time": "string",
+        "version": "string",
+        "voices": "array"
+      },
+      "stdout": "json"
+    },
+    "preview FILE OUT.wav JSON | preview preview.wav | #0": {
+      "exit": 0,
+      "keys": {
+        "block_frames": "number",
+        "command": "string",
+        "edge_fade_frames": "number",
+        "edits": {
+          "[]": "empty"
+        },
+        "first_changed_frame_pre_fade": "null",
+        "frames": "number",
+        "hardware_output": "boolean",
+        "last_20ms_peak_pre_fade": "number",
+        "live": "boolean",
+        "loop_frames": "number",
+        "loops": "number",
+        "max_wrap_step": "number",
+        "max_wrap_step_pre_fade": "number",
+        "offline_equal_frames_before_edits_pre_fade": "number",
+        "ok": "boolean",
+        "paced": "boolean",
+        "peak": "number",
+        "peak_pre_fade": "number",
+        "preparation": {
+          "cached_backing": {
+            "[]": "string"
+          },
+          "common_trim_db": "number",
+          "offline_frames": "number",
+          "offline_ms": "number",
+          "offline_tail_risk": "boolean",
+          "pre_roll_frames": "number",
+          "warm_ms": "number"
+        },
+        "ramp_frames": "number",
+        "rate": "number",
+        "synthesized_layer": "string",
+        "tail": "string",
+        "timing": {
+          "basis": "string",
+          "blocks": "number",
+          "elapsed_ms": "number",
+          "last_block_frames": "number",
+          "mean_headroom_percent": "number",
+          "minimum_wall_slack_ms": "null",
+          "period_ms": "number",
+          "processing_max_ms": "number",
+          "processing_mean_ms": "number",
+          "processing_misses": "number",
+          "processing_ms": "number",
+          "processing_p99_ms": "number",
+          "wall_deadline_misses": "null",
+          "worst_headroom_percent": "number",
+          "worst_start_delay_ms": "null",
+          "worst_wall_headroom_percent": "null"
+        },
+        "version": "string",
+        "voice": "string"
+      },
+      "stdout": "json"
+    },
+    "recipes [JSON] | recipes | #0": {
+      "exit": 0,
+      "keys": {
+        "command": "string",
+        "ok": "boolean",
+        "recipes": {
+          "[]": {
+            "character": "string",
+            "end?": "number",
+            "id": "string",
+            "intent": "string",
+            "kind": "string",
+            "layer": "string",
+            "ops": {
+              "[]": {
+                "end?": "number",
+                "gesture?": {
+                  "id": "string",
+                  "links": {
+                    "[]": {
+                      "from": "number",
+                      "param": "string",
+                      "to": "number"
+                    }
+                  },
+                  "points": {
+                    "[]": {
+                      "beat": "number",
+                      "curve?": "string",
+                      "value": "number"
+                    }
+                  }
+                },
+                "id?": "string",
+                "lane?": {
+                  "param": "string",
+                  "points": {
+                    "[]": {
+                      "beat": "number",
+                      "value": "number"
+                    }
+                  }
+                },
+                "layer?": "string",
+                "omit?": {
+                  "[]": "number"
+                },
+                "op": "string",
+                "param?": "string",
+                "pattern?": {
+                  "accent": "number",
+                  "chord?": {
+                    "[]": "number"
+                  },
+                  "end": "number",
+                  "gate": "number",
+                  "key?": "number",
+                  "layer": "string",
+                  "order?": "string",
+                  "rhythm": "string",
+                  "start": "number",
+                  "step": "number",
+                  "vel": "number"
+                },
+                "start?": "number",
+                "value?": "number|string"
+              }
+            },
+            "placement?": {
+              "bpm": "number",
+              "note": "string",
+              "points": {
+                "[]": {
+                  "beat": "number",
+                  "frame": "number",
+                  "seconds": "number",
+                  "value": "number"
+                }
+              },
+              "ranges": {
+                "[]": {
+                  "base_from": {
+                    "frame": "number",
+                    "seconds": "number"
+                  },
+                  "base_until": {
+                    "frame": "number",
+                    "seconds": "number"
+                  },
+                  "depth_from": {
+                    "frame": "number",
+                    "seconds": "number"
+                  },
+                  "depth_until": {
+                    "frame": "number",
+                    "seconds": "number"
+                  },
+                  "end": "number",
+                  "start": "number"
+                }
+              }
+            },
+            "role": "string",
+            "start?": "number",
+            "tags": {
+              "[]": "string"
+            },
+            "values": {
+              "accent?": "number",
+              "arrive?": "number",
+              "attack_ms?": "number",
+              "delay_feedback?": "number",
+              "delay_hz?": "number",
+              "delay_ms?": "number",
+              "delay_send?": "number",
+              "depth_db?": "number",
+              "detune_cents?": "number",
+              "fade_in?": "number",
+              "fade_out?": "number",
+              "first?": "number",
+              "from?": "number",
+              "gain?": "number",
+              "gate?": "number",
+              "key?": "number",
+              "leave?": "number",
+              "lfo_depth?": "number",
+              "release_ms?": "number",
+              "remaining?": "number",
+              "second?": "number",
+              "step?": "number",
+              "third?": "number",
+              "to?": "number",
+              "tone?": "number",
+              "vel?": "number"
+            }
+          }
+        },
+        "version": "string"
+      },
+      "stdout": "json"
+    },
+    "recipes [JSON] | recipes | #1": {
+      "exit": 0,
+      "keys": {
+        "command": "string",
+        "ok": "boolean",
+        "recipes": {
+          "[]": {
+            "character": "string",
+            "end": "number",
+            "id": "string",
+            "intent": "string",
+            "kind": "string",
+            "layer": "string",
+            "ops": {
+              "[]": {
+                "op": "string",
+                "pattern": {
+                  "accent": "number",
+                  "end": "number",
+                  "gate": "number",
+                  "key": "number",
+                  "layer": "string",
+                  "rhythm": "string",
+                  "start": "number",
+                  "step": "number",
+                  "vel": "number"
+                }
+              }
+            },
+            "role": "string",
+            "start": "number",
+            "tags": {
+              "[]": "string"
+            },
+            "values": {
+              "accent": "number",
+              "gate": "number",
+              "key": "number",
+              "step": "number",
+              "vel": "number"
+            }
+          }
+        },
+        "version": "string"
+      },
+      "stdout": "json"
+    },
+    "redo FILE [--if-match HASH] | redo | #0": {
+      "exit": 0,
+      "keys": {
+        "changed": "boolean",
+        "command": "string",
+        "file": "string",
+        "ok": "boolean",
+        "redo_left": "number",
+        "revision": "string",
+        "version": "string"
+      },
+      "stdout": "json"
+    },
+    "render FILE DIR | render loud | #2": {
+      "exit": 0,
+      "keys": {
+        "command": "string",
+        "common_trim_db": "number",
+        "dir": "string",
+        "format": "string",
+        "frames": "number",
+        "loudest_before_trim": {
+          "[]": {
+            "layer": "string",
+            "peak_dbfs": "number"
+          }
+        },
+        "midi": "string",
+        "mix": "string",
+        "mix_peak_before_trim_dbfs": "number",
+        "ok": "boolean",
+        "replaced": "boolean",
+        "reused": {
+          "[]": "empty"
+        },
+        "seconds": "number",
+        "silent": {
+          "[]": "empty"
+        },
+        "stems": {
+          "[]": {
+            "file": "string",
+            "layer": "string",
+            "peak_dbfs": "number"
+          }
+        },
+        "synthesized": {
+          "[]": "string"
+        },
+        "tail_risk": "boolean",
+        "tail_seconds": "number",
+        "version": "string"
+      },
+      "stdout": "json"
+    },
+    "render FILE DIR | render print | #0": {
+      "exit": 0,
+      "keys": {
+        "command": "string",
+        "common_trim_db": "number",
+        "dir": "string",
+        "format": "string",
+        "frames": "number",
+        "loudest_before_trim": {
+          "[]": "empty"
+        },
+        "midi": "string",
+        "mix": "string",
+        "mix_peak_before_trim_dbfs": "null",
+        "ok": "boolean",
+        "replaced": "boolean",
+        "reused": {
+          "[]": "empty"
+        },
+        "seconds": "number",
+        "silent": {
+          "[]": "empty"
+        },
+        "stems": {
+          "[]": {
+            "file": "string",
+            "layer": "string",
+            "peak_dbfs": "number"
+          }
+        },
+        "synthesized": {
+          "[]": "string"
+        },
+        "tail_risk": "boolean",
+        "tail_seconds": "number",
+        "version": "string"
+      },
+      "stdout": "json"
+    },
+    "render FILE DIR | render quiet | #1": {
+      "exit": 0,
+      "keys": {
+        "command": "string",
+        "common_trim_db": "number",
+        "dir": "string",
+        "format": "string",
+        "frames": "number",
+        "loudest_before_trim": {
+          "[]": "empty"
+        },
+        "midi": "string",
+        "mix": "string",
+        "mix_peak_before_trim_dbfs": "null",
+        "ok": "boolean",
+        "replaced": "boolean",
+        "reused": {
+          "[]": "empty"
+        },
+        "seconds": "number",
+        "silent": {
+          "[]": "empty"
+        },
+        "stems": {
+          "[]": {
+            "file": "string",
+            "layer": "string",
+            "peak_dbfs": "number"
+          }
+        },
+        "synthesized": {
+          "[]": "string"
+        },
+        "tail_risk": "boolean",
+        "tail_seconds": "number",
+        "version": "string"
+      },
+      "stdout": "json"
+    },
+    "schema [NAME] | schema new | #1": {
+      "exit": 0,
+      "keys": {
+        "command": "string",
+        "defaults": "object",
+        "dialect": "string",
+        "keywords": "array",
+        "name": "string",
+        "notes": "array",
+        "ok": "boolean",
+        "schema": "object",
+        "usage": "string",
+        "version": "string"
+      },
+      "stdout": "json"
+    },
+    "schema [NAME] | schema | #0": {
+      "exit": 0,
+      "keys": {
+        "command": "string",
+        "dialect": "string",
+        "format_version": "number",
+        "inputs": "object",
+        "keywords": "array",
+        "limits": "object",
+        "names": "array",
+        "notes": "array",
+        "ok": "boolean",
+        "version": "string"
+      },
+      "stdout": "json"
+    },
+    "skill install AGENT|--dir DIR [--create-home] [--force] [--dry-run] | skill install --dir skills | #0": {
+      "exit": 0,
+      "keys": {
+        "command": "string",
+        "dry_run": "boolean",
+        "installed_text": "string",
+        "marker": "string",
+        "ok": "boolean",
+        "results": {
+          "[]": {
+            "action": "string",
+            "changed": "boolean",
+            "created_folders": {
+              "[]": "string"
+            },
+            "file": "string",
+            "message": "string",
+            "target": "string"
+          }
+        },
+        "version": "string"
+      },
+      "stdout": "json"
+    },
+    "skill targets | skill targets | #0": {
+      "exit": 0,
+      "keys": {
+        "command": "string",
+        "ok": "boolean",
+        "states": {
+          "absent": "string",
+          "installed": "string",
+          "outdated": "string",
+          "unmarked": "string",
+          "unusable": "string"
+        },
+        "targets": {
+          "[]": {
+            "agent": "string",
+            "file": "string",
+            "home": "string",
+            "home_exists": "boolean",
+            "read_by": {
+              "[]": "string"
+            },
+            "state": "string"
+          }
+        },
+        "usage": "string",
+        "version": "string"
+      },
+      "stdout": "json"
+    },
+    "skill uninstall AGENT|--dir DIR [--dry-run] | skill uninstall --dir skills | #0": {
+      "exit": 0,
+      "keys": {
+        "command": "string",
+        "dry_run": "boolean",
+        "installed_text": "string",
+        "marker": "string",
+        "ok": "boolean",
+        "results": {
+          "[]": {
+            "action": "string",
+            "changed": "boolean",
+            "file": "string",
+            "message": "string",
+            "removed_folders": {
+              "[]": "string"
+            },
+            "target": "string"
+          }
+        },
+        "version": "string"
+      },
+      "stdout": "json"
+    },
+    "skill | skill | #0": {
+      "exit": 0,
+      "stdout": "markdown"
+    },
+    "suggest FILE JSON | suggest | #0": {
+      "exit": 0,
+      "keys": {
+        "advice": "string",
+        "command": "string",
+        "decision": "string",
+        "ok": "boolean",
+        "ops": {
+          "[]": "empty"
+        },
+        "reason": "string",
+        "revision": "string",
+        "version": "string"
+      },
+      "stdout": "json"
+    },
+    "take FILE list | take list | #0": {
+      "exit": 0,
+      "keys": {
+        "command": "string",
+        "damaged": {
+          "[]": "empty"
+        },
+        "directory": "string",
+        "file": "string",
+        "limits": {
+          "bytes_per_take": "number",
+          "bytes_total": "number",
+          "takes": "number"
+        },
+        "ok": "boolean",
+        "revision": "string",
+        "takes": {
+          "[]": {
+            "beats": "number",
+            "bpm": "number",
+            "bytes": "number",
+            "current": "boolean",
+            "differs": {
+              "layers": {
+                "[]": "empty|string"
+              },
+              "only_in_project": {
+                "[]": "empty"
+              },
+              "only_in_take": {
+                "[]": "empty"
+              },
+              "project": {
+                "[]": "empty"
+              }
+            },
+            "layers": {
+              "[]": "string"
+            },
+            "locks": {
+              "[]": "empty"
+            },
+            "mixable": "boolean",
+            "name": "string",
+            "revision": "string",
+            "seed": "number",
+            "title": "string"
+          }
+        },
+        "version": "string"
+      },
+      "stdout": "json"
+    },
+    "take FILE mix JSON [--if-match HASH] | take mix | #0": {
+      "exit": 0,
+      "keys": {
+        "base": "string",
+        "changed": "boolean",
+        "command": "string",
+        "file": "string",
+        "from": {
+          "pad": "string"
+        },
+        "layers_added": {
+          "[]": "empty"
+        },
+        "layers_changed": {
+          "[]": "string"
+        },
+        "layers_removed": {
+          "[]": "empty"
+        },
+        "ok": "boolean",
+        "revision": "string",
+        "version": "string"
+      },
+      "stdout": "json"
+    },
+    "take FILE restore NAME [--if-match HASH] | take restore a | #0": {
+      "exit": 0,
+      "keys": {
+        "changed": "boolean",
+        "command": "string",
+        "file": "string",
+        "layers_added": {
+          "[]": "empty"
+        },
+        "layers_changed": {
+          "[]": "string"
+        },
+        "layers_removed": {
+          "[]": "empty"
+        },
+        "ok": "boolean",
+        "revision": "string",
+        "take": "string",
+        "version": "string"
+      },
+      "stdout": "json"
+    },
+    "take FILE save NAME [--if-match HASH] | take save a | #0": {
+      "exit": 0,
+      "keys": {
+        "bytes": "number",
+        "command": "string",
+        "file": "string",
+        "ok": "boolean",
+        "revision": "string",
+        "take": "string",
+        "version": "string"
+      },
+      "stdout": "json"
+    },
+    "take FILE save NAME [--if-match HASH] | take save b | #1": {
+      "exit": 0,
+      "keys": {
+        "bytes": "number",
+        "command": "string",
+        "file": "string",
+        "ok": "boolean",
+        "revision": "string",
+        "take": "string",
+        "version": "string"
+      },
+      "stdout": "json"
+    },
+    "undo FILE [--if-match HASH] | undo | #0": {
+      "exit": 0,
+      "keys": {
+        "changed": "boolean",
+        "command": "string",
+        "file": "string",
+        "ok": "boolean",
+        "revision": "string",
+        "version": "string"
+      },
+      "stdout": "json"
+    }
+  },
+  "stderr_lines": {
+    "PHYZOME_CACHE_LOG": {
+      "phyzome_cache": "object",
+      "version": "string"
+    },
+    "PHYZOME_METERS": {
+      "advice": "string",
+      "common_trim_db": "number",
+      "stems": "object",
+      "tail_risk": "boolean",
+      "version": "string"
+    }
+  },
+  "usage_forms": [
+    "--version",
+    "help",
+    "skill",
+    "skill targets",
+    "skill install AGENT|--dir DIR [--create-home] [--force] [--dry-run]",
+    "skill uninstall AGENT|--dir DIR [--dry-run]",
+    "guide [TOPIC]",
+    "licences",
+    "params",
+    "musician",
+    "schema [NAME]",
+    "new FILE JSON",
+    "recipes [JSON]",
+    "diagnose FILE [MIX.wav]",
+    "suggest FILE JSON",
+    "preview FILE OUT.wav JSON",
+    "audition FILE OUT.wav JSON",
+    "fit JSON",
+    "fit FILE JSON",
+    "cues FILE [JSON]",
+    "deliver FILE OUT.wav JSON",
+    "inspect FILE [--revision]",
+    "diff FILE JSON",
+    "edit FILE JSON [--if-match HASH]",
+    "undo FILE [--if-match HASH]",
+    "redo FILE [--if-match HASH]",
+    "take FILE save NAME [--if-match HASH]",
+    "take FILE list",
+    "take FILE restore NAME [--if-match HASH]",
+    "take FILE mix JSON [--if-match HASH]",
+    "render FILE DIR",
+    "midi FILE MIDI",
+    "import MIDI FILE",
+    "cache status|clear"
+  ],
+  "version_line": "0.5"
+}

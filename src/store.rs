@@ -1,0 +1,685 @@
+//! A writer locks its output parent. Each published file is complete, never
+//! truncated in place. The undo log is written ahead of an edit, after an undo.
+//! Redo history and takes are plain files beside the project; see `change`.
+use crate::{edit, memory, model::Project};
+use rustix::fs::{Mode, OFlags};
+use serde::{Deserialize, Serialize};
+use serde_json::{Value, json};
+use std::{
+    fs::{self, File},
+    io::{self, Read, Write},
+    os::unix::fs::{MetadataExt, PermissionsExt},
+    path::{Path, PathBuf},
+};
+
+mod takes;
+pub(crate) use takes::{CURRENT, catalog as takes_catalog, list as take_list, save as take_save};
+
+pub(crate) const PROJECT_LIMIT: usize = 4 << 20;
+const LOG_LIMIT: usize = 16 << 20;
+/// Snapshots kept by the undo journal and by the redo file.
+const HISTORY: usize = 16;
+/// The redo file's size limit. Every state in it was the project or in the
+/// journal at the last change (edit, restore or mix); undo and redo only move
+/// states between the two, and the state the project holds is in neither.
+/// The journal is at most `LOG_LIMIT` bytes:
+///     20 (`{"phyzome_undo_v1":[`) + 76 (`],"head":"`, 64 hex, `"}`)
+///     + each snapshot as a JSON string + one comma between two.
+/// The redo file has the same 96 bytes of framing, so it can exceed the
+/// journal only by the last change's project minus the state the project now
+/// holds. A project is at most `PROJECT_LIMIT` bytes of valid JSON, whose only
+/// characters JSON-escaped in a string are `"`, `\`, tab, newline and carriage
+/// return, two bytes each: at most `2 * PROJECT_LIMIT + 2` with its quotes,
+/// and the state left behind takes more than 2. So the redo file never needs
+/// more than this, and `undo` never has to drop a state to write it.
+const REDO_LIMIT: usize = LOG_LIMIT + 2 * PROJECT_LIMIT;
+pub const MANIFEST: &str = ".phyzome-export";
+/// Sidecars of `NAME`, each `.NAME` plus a suffix: the v1 undo journal (shared
+/// with v0.3), the redo file and the takes directory (v0.4 only).
+const UNDO: &str = ".phyzome-undo";
+const REDO: &str = ".phyzome-redo";
+const TAKES: &str = ".phyzome-takes";
+
+pub fn exists(path: &Path) -> Result<bool, String> {
+    match path.symlink_metadata() {
+        Ok(_) => Ok(true),
+        Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(false),
+        Err(e) => Err(e.to_string()),
+    }
+}
+
+pub fn regular(path: &Path, limit: usize) -> Result<File, String> {
+    let check = |m: fs::Metadata| {
+        if !m.is_file() || m.nlink() != 1 || m.len() > limit as u64 {
+            return Err(format!(
+                "expected regular file without links, up to {limit} bytes: {}",
+                path.display()
+            ));
+        }
+        Ok(())
+    };
+    check(
+        path.symlink_metadata()
+            .map_err(|e| format!("{}: {e}", path.display()))?,
+    )?;
+    let file = File::from(
+        rustix::fs::open(
+            path,
+            OFlags::RDONLY | OFlags::NOFOLLOW | OFlags::NONBLOCK | OFlags::CLOEXEC,
+            Mode::empty(),
+        )
+        .map_err(|e| e.to_string())?,
+    );
+    check(file.metadata().map_err(|e| e.to_string())?)?;
+    Ok(file)
+}
+
+pub fn read(path: &Path, limit: usize) -> Result<Vec<u8>, String> {
+    let mut data = vec![];
+    regular(path, limit)?
+        .take(limit as u64 + 1)
+        .read_to_end(&mut data)
+        .map_err(|e| e.to_string())?;
+    if data.len() > limit {
+        return Err("file exceeds size limit".into());
+    }
+    Ok(data)
+}
+
+/// Hold the lock until after sync. Rebuild the path without trailing slashes
+/// so they cannot turn a final symlink into a followed directory.
+pub struct Output {
+    pub path: PathBuf,
+    pub parent: PathBuf,
+    dir: File,
+}
+
+impl Output {
+    pub fn lock(path: &Path) -> Result<Self, String> {
+        let name = path
+            .file_name()
+            .ok_or("output needs a file or directory name")?;
+        let text = path
+            .to_str()
+            .ok_or("expected UTF-8 output path")?
+            .trim_end_matches('/');
+        if text.ends_with("/.")
+            || [UNDO, REDO, TAKES].iter().any(|s| text.ends_with(s))
+            || name == MANIFEST
+        {
+            return Err("unsafe or reserved output path".into());
+        }
+        let parent = path
+            .parent()
+            .filter(|p| !p.as_os_str().is_empty())
+            .unwrap_or(Path::new("."))
+            .canonicalize()
+            .map_err(|e| format!("output parent: {e}"))?;
+        let dir = File::from(
+            rustix::fs::open(
+                &parent,
+                OFlags::RDONLY | OFlags::DIRECTORY | OFlags::CLOEXEC | OFlags::NOFOLLOW,
+                Mode::empty(),
+            )
+            .map_err(|e| format!("output parent: {e}"))?,
+        );
+        dir.try_lock()
+            .map_err(|e| format!("cannot lock output parent: {e}"))?;
+        // A take never changes, so nothing writes beside one, at any depth.
+        if parent.ancestors().any(|a| {
+            a.file_name()
+                .is_some_and(|n| n.as_encoded_bytes().ends_with(TAKES.as_bytes()))
+        }) {
+            return Err("refusing to write inside a takes directory; takes are immutable".into());
+        }
+        for ancestor in parent.ancestors() {
+            if exists(&ancestor.join(MANIFEST))? {
+                return Err("refusing to write inside an export".into());
+            }
+        }
+        Ok(Self {
+            path: parent.join(name),
+            parent,
+            dir,
+        })
+    }
+
+    fn lock_file(path: &Path) -> Result<Self, String> {
+        if path.as_os_str().as_encoded_bytes().ends_with(b"/") {
+            return Err("file path must not end with '/'".into());
+        }
+        Self::lock(path)
+    }
+
+    pub fn sync(&self) -> Result<(), String> {
+        self.dir
+            .sync_all()
+            .map_err(|e| format!("published, but directory sync failed: {e}"))
+    }
+
+    fn write(&self, path: &Path, data: &[u8], replace: bool) -> Result<(), String> {
+        self.write_mode(path, data, replace, 0o600)
+    }
+
+    /// Write through a temporary file created with `mode`, from which the
+    /// process umask is taken as for any file a program creates.
+    fn write_mode(&self, path: &Path, data: &[u8], replace: bool, mode: u32) -> Result<(), String> {
+        let mut tmp = tempfile::Builder::new()
+            .permissions(fs::Permissions::from_mode(mode))
+            .tempfile_in(&self.parent)
+            .map_err(|e| e.to_string())?;
+        tmp.write_all(data)
+            .and_then(|_| tmp.as_file().sync_all())
+            .map_err(|e| e.to_string())?;
+        if replace {
+            tmp.persist(path)
+        } else {
+            tmp.persist_noclobber(path)
+        }
+        .map_err(|e| format!("cannot save {}: {e}", path.display()))?;
+        self.sync()
+    }
+
+    fn sidecar(&self, suffix: &str) -> PathBuf {
+        sidecar(&self.parent, &self.path, suffix)
+    }
+
+    fn log(&self) -> PathBuf {
+        self.sidecar(UNDO)
+    }
+
+    /// A new file must not inherit history left by an earlier file of that name.
+    fn fresh(&self) -> Result<(), String> {
+        // The phrases "undo file already exists", "a redo file or takes
+        // directory already exists for this name" and "choose a fresh
+        // filename" are what v0.3 and v0.4 printed: scripts match them, so
+        // they stay, with the paths and the way on added around them.
+        let mut found = vec![];
+        if exists(&self.log())? {
+            found.push(format!(
+                "undo file already exists (the undo journal {})",
+                self.log().display()
+            ));
+        }
+        let mut later = vec![];
+        for (suffix, what) in [(REDO, "the redo file"), (TAKES, "the takes folder")] {
+            let path = self.sidecar(suffix);
+            if sidecar_exists(&path)? {
+                later.push(format!("{what} {}", path.display()));
+            }
+        }
+        if !later.is_empty() {
+            found.push(format!(
+                "a redo file or takes directory already exists for this name ({})",
+                later.join(", ")
+            ));
+        }
+        if found.is_empty() {
+            return Ok(());
+        }
+        Err(format!(
+            "history from an earlier project named {} is still here: {}. A new project never takes over another's history: choose a fresh filename, or, if the project that history belonged to is really gone, remove those files and run this again",
+            self.path.display(),
+            found.join("; ")
+        ))
+    }
+}
+
+/// Whether a v0.4 sidecar exists. A name too long to exist cannot exist: v0.3
+/// takes project names up to the undo journal's length, and the takes
+/// directory's name is one byte longer.
+fn sidecar_exists(path: &Path) -> Result<bool, String> {
+    match path.symlink_metadata() {
+        Ok(_) => Ok(true),
+        Err(e) if too_long(&e) || e.kind() == io::ErrorKind::NotFound => Ok(false),
+        Err(e) => Err(format!("{}: {e}", path.display())),
+    }
+}
+
+fn too_long(e: &io::Error) -> bool {
+    e.raw_os_error() == Some(rustix::io::Errno::NAMETOOLONG.raw_os_error())
+}
+
+fn sidecar(parent: &Path, path: &Path, suffix: &str) -> PathBuf {
+    parent.join(format!(
+        ".{}{suffix}",
+        path.file_name().unwrap().to_string_lossy()
+    ))
+}
+
+/// A new project file: readable by its owner only, like its undo history.
+pub fn create(path: &Path, data: &[u8]) -> Result<(), String> {
+    let out = Output::lock_file(path)?;
+    out.fresh()?;
+    out.write(&out.path, data, false)
+}
+
+/// A new export (a WAV from `deliver`, `audition` or `preview`, a MIDI file
+/// from `midi`), with the same checks as `create`. It is made to be played
+/// and shared, so its mode is 0666 less the process umask, as for any file a
+/// program creates and as `render` writes its files (0644 under the usual
+/// umask 022).
+pub fn create_export(path: &Path, data: &[u8]) -> Result<(), String> {
+    let out = Output::lock_file(path)?;
+    out.fresh()?;
+    out.write_mode(&out.path, data, false, 0o666)
+}
+
+/// The checks `create` will make, and that the file does not exist yet, so a
+/// slow command can refuse a bad output before doing any work. Returns the
+/// path through the real parent. `create` checks again when it writes.
+pub fn check_new(path: &Path) -> Result<PathBuf, String> {
+    let out = Output::lock_file(path)?;
+    out.fresh()?;
+    if exists(&out.path)? {
+        return Err(format!(
+            "{} already exists; choose a new file",
+            path.display()
+        ));
+    }
+    Ok(out.path)
+}
+
+pub(crate) fn parse(bytes: &[u8]) -> Result<Project, String> {
+    if bytes.iter().find(|b| !b.is_ascii_whitespace()) != Some(&b'{') {
+        return Err("expected a JSON project object".into());
+    }
+    let mut project: Project = serde_json::from_slice(bytes).map_err(|e| {
+        let text = String::from_utf8_lossy(bytes);
+        format!(
+            "invalid project: {}",
+            crate::schema::explain("project", &text, &e)
+        )
+    })?;
+    project.validate()?;
+    for layer in &mut project.layers {
+        if layer.synth.is_none() {
+            layer.synth = crate::model::Synth::for_voice(&layer.voice);
+        }
+        if layer.drum.is_none() {
+            layer.drum = crate::model::Drum::for_voice(&layer.voice);
+        }
+    }
+    Ok(project)
+}
+
+pub fn load(path: &Path) -> Result<Project, String> {
+    parse(&read(path, PROJECT_LIMIT)?)
+}
+
+pub fn serialize(project: &Project) -> Result<Vec<u8>, String> {
+    project.validate()?;
+    let mut data = serde_json::to_vec_pretty(project).map_err(|e| e.to_string())?;
+    data.push(b'\n');
+    if data.len() > PROJECT_LIMIT {
+        return Err("project exceeds 4 MiB".into());
+    }
+    Ok(data)
+}
+
+#[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Journal {
+    phyzome_undo_v1: Vec<String>,
+    head: String,
+    /// `open` dropped a snapshot an interrupted command left. Never stored.
+    #[serde(skip)]
+    reconciled: bool,
+}
+
+impl Journal {
+    fn open(out: &Output, current: &str) -> Result<Self, String> {
+        let head = digest(current.as_bytes());
+        if !exists(&out.log())? {
+            return Ok(Self {
+                phyzome_undo_v1: vec![],
+                head,
+                reconciled: false,
+            });
+        }
+        let mut journal: Self = serde_json::from_slice(&read(&out.log(), LOG_LIMIT)?)
+            .map_err(|e| format!("invalid undo file: {e}"))?;
+        if journal.phyzome_undo_v1.len() > HISTORY {
+            return Err("invalid undo log length".into());
+        }
+        if journal.head != head {
+            // Interrupted between the two renames: the file still/already
+            // holds the last snapshot. Reconcile without applying it twice.
+            if journal.phyzome_undo_v1.last().map(String::as_str) != Some(current) {
+                return Err(
+                    "undo file does not match project; preserve both and edit a fresh copy".into(),
+                );
+            }
+            journal.phyzome_undo_v1.pop();
+            journal.reconciled = true;
+        }
+        Ok(journal)
+    }
+
+    fn save(&mut self, out: &Output, next: &[u8]) -> Result<(), String> {
+        self.head = digest(next);
+        while self.phyzome_undo_v1.len() > HISTORY {
+            self.phyzome_undo_v1.remove(0);
+        }
+        loop {
+            let bytes = serde_json::to_vec(&self).map_err(|e| e.to_string())?;
+            if bytes.len() <= LOG_LIMIT {
+                return out.write(&out.log(), &bytes, exists(&out.log())?);
+            }
+            self.phyzome_undo_v1.remove(0);
+        }
+    }
+}
+
+/// States `undo` left, the next one to redo last. `head` is the revision they
+/// apply to. A separate file: the v1 journal above must stay byte-compatible
+/// with v0.3, which knows nothing of redo and rejects unknown fields.
+#[derive(Default, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Redo {
+    phyzome_redo_v1: Vec<String>,
+    head: String,
+}
+
+enum RedoState {
+    Missing,
+    Ready(Redo),
+    /// Recorded for another revision: never applied, kept until replaced.
+    Stale(String),
+    Damaged(String),
+}
+
+impl Redo {
+    fn open(out: &Output, current: &str) -> RedoState {
+        let path = out.sidecar(REDO);
+        match sidecar_exists(&path) {
+            Ok(false) => return RedoState::Missing,
+            Err(e) => return RedoState::Damaged(e),
+            Ok(true) => {}
+        }
+        let mut redo: Self = match read(&path, REDO_LIMIT)
+            .and_then(|b| serde_json::from_slice(&b).map_err(|e| e.to_string()))
+        {
+            Ok(redo) => redo,
+            Err(e) => return RedoState::Damaged(e),
+        };
+        let hex = |h: &str| h.len() == 64 && h.bytes().all(|b| b.is_ascii_hexdigit());
+        if redo.phyzome_redo_v1.len() > HISTORY || !hex(&redo.head) {
+            return RedoState::Damaged("invalid redo history length or revision".into());
+        }
+        let head = digest(current.as_bytes());
+        if redo.head != head {
+            // An undo writes this file first and a redo writes it last, so a
+            // process killed between renames leaves the project equal to the
+            // newest entry. Drop it: redoing to the state the project already
+            // has would apply it twice. Anything else is stale.
+            if redo.phyzome_redo_v1.last().map(String::as_str) != Some(current) {
+                return RedoState::Stale(redo.head);
+            }
+            redo.phyzome_redo_v1.pop();
+            redo.head = head;
+        }
+        RedoState::Ready(redo)
+    }
+
+    /// The file's bytes for revision `head` (`None`: empty, so no file), or
+    /// why it cannot be stored. Nothing is ever dropped: each entry is a state
+    /// `redo` could restore. Within `REDO_LIMIT` this refuses only a history
+    /// revived by an older phyzome or by hand (see `REDO_LIMIT`).
+    fn encode(&mut self, head: String) -> Result<Option<Vec<u8>>, String> {
+        self.head = head;
+        if self.phyzome_redo_v1.is_empty() {
+            return Ok(None);
+        }
+        let bytes = serde_json::to_vec(&self).map_err(|e| e.to_string())?;
+        if self.phyzome_redo_v1.len() > HISTORY || bytes.len() > REDO_LIMIT {
+            return Err(format!(
+                "the redo history would hold {} states in {} bytes, beyond its limit of {HISTORY} states \
+                 and {REDO_LIMIT} bytes",
+                self.phyzome_redo_v1.len(),
+                bytes.len()
+            ));
+        }
+        Ok(Some(bytes))
+    }
+
+    fn store(out: &Output, bytes: Option<Vec<u8>>) -> Result<(), String> {
+        let path = out.sidecar(REDO);
+        match bytes {
+            Some(bytes) => out.write(&path, &bytes, exists(&path)?),
+            None => match fs::remove_file(&path) {
+                Ok(()) => out.sync(),
+                Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(()),
+                Err(e) => Err(format!("cannot remove the redo file: {e}")),
+            },
+        }
+    }
+}
+
+fn digest(bytes: &[u8]) -> String {
+    blake3::hash(bytes).to_hex().to_string()
+}
+
+/// A single read supplies both the model and its byte revision.
+pub fn snapshot(path: &Path, proposal: Option<&str>) -> Result<Value, String> {
+    let bytes = read(path, PROJECT_LIMIT)?;
+    let project = parse(&bytes)?;
+    let revision = digest(&bytes);
+    if let Some(input) = proposal {
+        let next = edit::apply(&project, input)?;
+        let changed = next != project;
+        if changed {
+            serialize(&next)?;
+        }
+        let changes = edit::diff(&project, &next);
+        Ok(json!({"revision":revision,"changed":changed,"changes":changes}))
+    } else {
+        Ok(json!({"revision":revision,"project":project}))
+    }
+}
+
+/// A command that changes the project through the undo journal.
+pub(crate) enum Step<'a> {
+    Edit(&'a str),
+    Undo,
+    Redo,
+    Restore(&'a str),
+    Mix(&'a str),
+}
+
+// Crash safety. Each write below is one atomic rename followed by a directory
+// sync, so a kill leaves every file either old or new. P is the project, J the
+// undo journal, R the redo file; C the current state, N the next.
+//
+// - edit, restore, mix, redo: J (C pushed, head N), then P = N, then R. Killed
+//   after J: P is still C and `Journal::open` drops the pushed C (as in v0.3);
+//   R still matches C. Killed after P: the change is complete. A redo left R
+//   holding N on top: `Redo::open` sees N equals P and drops it. An edit only
+//   failed to remove R, which no longer matches P and is refused as stale,
+//   with two exceptions, both real earlier transitions: if N is R's newest
+//   state, the edit was the same transition as a redo and the history goes on
+//   as after one; if N is the revision R was recorded for, R applies again.
+// - undo: if `Journal::open` dropped a leftover snapshot, J is rewritten as
+//   reconciled first (a state v0.3 also reads as consistent). Then R (C
+//   pushed, head X), then P = X, then J. Killed after R: P is C, which is R's
+//   newest entry, so `Redo::open` drops it and the earlier redo history is
+//   intact. Killed after P: `Journal::open` sees X on top of J and drops it;
+//   R already matches X. Without the first rewrite, an undo killed after P
+//   following an edit killed after J would leave J matching neither state.
+//
+// No order applies a snapshot twice, and every state reachable by undo or redo
+// before the kill still is, except that an interrupted edit's stale R can no
+// longer be redone (the edit was meant to clear it).
+pub(crate) fn change(path: &Path, step: Step, expected: Option<&str>) -> Result<Value, String> {
+    let out = Output::lock_file(path)?;
+    let bytes = read(&out.path, PROJECT_LIMIT)?;
+    let revision = digest(&bytes);
+    if expected.is_some_and(|hash| hash != revision) {
+        return Err("stale revision: inspect the project before retrying".into());
+    }
+    let project = parse(&bytes)?;
+    let current = String::from_utf8(bytes).map_err(|e| e.to_string())?;
+    if let Step::Redo = step {
+        // The redo file first: after another program changed the project, it
+        // is the clearer reason (the journal may not match either).
+        let history = open_redo(&out, &current)?;
+        return redo(&out, Journal::open(&out, &current)?, current, history);
+    }
+    let journal = Journal::open(&out, &current)?;
+    let (command, next, mut response) = match step {
+        Step::Undo => return undo(&out, journal, current),
+        Step::Redo => unreachable!("handled above"),
+        Step::Edit(operations) => {
+            let next = edit::apply(&project, operations)?;
+            let bytes = (next != project).then(|| serialize(&next)).transpose()?;
+            // Which layers the edit touched, as take restore reports it.
+            ("edit", bytes, takes::layer_changes(&project, &next))
+        }
+        Step::Restore(name) => {
+            let (bytes, take) = takes::load(&out.sidecar(TAKES), name)?;
+            memory::check_locks(&project, &take, None)
+                .map_err(|e| format!("cannot restore take {name}: {e}; nothing was written"))?;
+            let mut report = takes::layer_changes(&project, &take);
+            report["take"] = name.into();
+            let next = (bytes != current.as_bytes()).then_some(bytes);
+            ("take restore", next, report)
+        }
+        Step::Mix(input) => {
+            let (next, report) = takes::mix(&out.sidecar(TAKES), &project, input)?;
+            memory::check_locks(&project, &next, None)
+                .map_err(|e| format!("mix refused: {e}; nothing was written"))?;
+            let bytes = (next != project).then(|| serialize(&next)).transpose()?;
+            ("take mix", bytes, report)
+        }
+    };
+    let changed = next.is_some();
+    let revision = next.as_deref().map_or(revision, digest);
+    if let Some(next) = next {
+        commit(&out, journal, current, &next)?;
+    }
+    let mut receipt = json!({"ok":true,"command":command,"revision":revision,"changed":changed});
+    if let (Some(receipt), Some(extra)) = (receipt.as_object_mut(), response.as_object_mut()) {
+        receipt.append(extra);
+    }
+    Ok(receipt)
+}
+
+/// Journal first, then the project (as in v0.3), then clear the redo history.
+fn commit(out: &Output, mut journal: Journal, current: String, next: &[u8]) -> Result<(), String> {
+    journal.phyzome_undo_v1.push(current);
+    journal.save(out, next)?;
+    out.write(&out.path, next, true)?;
+    // Best effort, after the change is complete: a redo file left behind no
+    // longer matches the project, so `redo` refuses it as stale. An edit pays
+    // one failed unlink when there is no redo history.
+    if fs::remove_file(out.sidecar(REDO)).is_ok() {
+        let _ = out.sync();
+    }
+    Ok(())
+}
+
+/// A snapshot from the journal or the redo file, checked before it is used.
+fn checked(snapshot: &str) -> Result<(), String> {
+    if snapshot.len() > PROJECT_LIMIT {
+        return Err("invalid undo snapshot size".into());
+    }
+    parse(snapshot.as_bytes()).map(|_| ())
+}
+
+/// `undo` never discards a state `redo` could otherwise restore, and never
+/// does so silently: whatever the journal holds, undoing all of it and redoing
+/// all of it returns to the exact starting bytes (see `REDO_LIMIT`). A redo
+/// history that cannot take one more state is refused before anything changes.
+fn undo(out: &Output, mut journal: Journal, current: String) -> Result<Value, String> {
+    let previous = journal
+        .phyzome_undo_v1
+        .last()
+        .cloned()
+        .ok_or("nothing to undo")?;
+    checked(&previous)?;
+    let revision = digest(previous.as_bytes());
+    // A stale or damaged redo file is replaced: it could never be applied.
+    let mut redo = match Redo::open(out, &current) {
+        RedoState::Ready(redo) => redo,
+        _ => Redo::default(),
+    };
+    redo.phyzome_redo_v1.push(current.clone());
+    let redo = redo.encode(revision.clone()).map_err(|e| {
+        format!(
+            "cannot undo: {e}, and undo never drops a state redo could restore. Nothing was changed. \
+             Redo first, or remove {} to discard the redo history",
+            out.sidecar(REDO).display()
+        )
+    })?;
+    if journal.reconciled {
+        // An interrupted command left a snapshot that `open` dropped in
+        // memory. Undo writes the project before the journal, so store the
+        // reconciled journal first: a second interruption then leaves a
+        // journal that matches, as v0.3 would read it, instead of one that
+        // matches neither state.
+        journal.save(out, current.as_bytes())?;
+    }
+    journal.phyzome_undo_v1.pop();
+    Redo::store(out, redo)?;
+    out.write(&out.path, previous.as_bytes(), true)?;
+    journal.save(out, previous.as_bytes())?;
+    Ok(json!({"ok":true,"command":"undo","revision":revision,"changed":true}))
+}
+
+/// The redo history for `current`, or why `redo` must refuse.
+fn open_redo(out: &Output, current: &str) -> Result<Redo, String> {
+    match Redo::open(out, current) {
+        RedoState::Ready(redo) => Ok(redo),
+        RedoState::Missing => Err("nothing to redo".into()),
+        RedoState::Damaged(e) => Err(format!(
+            "the redo file {} is damaged ({e}); nothing was applied. Delete it to discard the redo history",
+            out.sidecar(REDO).display()
+        )),
+        RedoState::Stale(recorded) => Err(format!(
+            "the redo history is stale: it was recorded at revision {recorded}, but the project is now at \
+             {} (changed by another program, an older phyzome or by hand). Nothing was applied; the next \
+             undo or edit replaces it",
+            digest(current.as_bytes())
+        )),
+    }
+}
+
+fn redo(
+    out: &Output,
+    mut journal: Journal,
+    current: String,
+    mut redo: Redo,
+) -> Result<Value, String> {
+    let next = redo.phyzome_redo_v1.pop().ok_or("nothing to redo")?;
+    checked(&next).map_err(|e| {
+        format!(
+            "the redo file {} holds a state that is not a valid project ({e}); nothing was applied. \
+             Remove the redo file to discard the redo history; the undo journal is unaffected",
+            out.sidecar(REDO).display()
+        )
+    })?;
+    let revision = digest(next.as_bytes());
+    let left = redo.phyzome_redo_v1.len();
+    let remaining = redo.encode(revision.clone())?;
+    journal.phyzome_undo_v1.push(current);
+    journal.save(out, next.as_bytes())?;
+    out.write(&out.path, next.as_bytes(), true)?;
+    Redo::store(out, remaining).map_err(|e| {
+        format!("redo applied (revision {revision}), but the redo file was not updated: {e}")
+    })?;
+    Ok(json!({"ok":true,"command":"redo","revision":revision,"changed":true,"redo_left":left}))
+}
+
+/// A version named in a request: a take of `file`, or `@current`, the file.
+pub(crate) fn version(file: &Path, name: &str) -> Result<(Vec<u8>, Project), String> {
+    if name == takes::CURRENT {
+        let bytes = read(file, PROJECT_LIMIT)?;
+        let project = parse(&bytes)?;
+        return Ok((bytes, project));
+    }
+    takes::load(&takes::dir_of(file)?, name)
+}
+
+pub(crate) fn revision(bytes: &[u8]) -> String {
+    digest(bytes)
+}

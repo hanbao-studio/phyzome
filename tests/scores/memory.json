@@ -1,0 +1,256 @@
+{
+  "version": 1,
+  "title": "Test memory and locks",
+  "bpm": 90.0,
+  "beats": 16.0,
+  "seed": 17,
+  "layers": [
+    {
+      "id": "pad",
+      "voice": "pad",
+      "gain": 0.66,
+      "pan": 0.0,
+      "tone": 0.43,
+      "space": 0.51,
+      "mute": false,
+      "notes": [
+        {
+          "beat": 0.0,
+          "len": 7.5,
+          "key": 57,
+          "vel": 70
+        },
+        {
+          "beat": 0.0,
+          "len": 7.5,
+          "key": 60,
+          "vel": 66
+        },
+        {
+          "beat": 0.0,
+          "len": 7.5,
+          "key": 64,
+          "vel": 64
+        },
+        {
+          "beat": 8.0,
+          "len": 7.5,
+          "key": 53,
+          "vel": 70
+        },
+        {
+          "beat": 8.0,
+          "len": 7.5,
+          "key": 57,
+          "vel": 66
+        },
+        {
+          "beat": 8.0,
+          "len": 7.5,
+          "key": 60,
+          "vel": 64
+        }
+      ],
+      "automation": []
+    },
+    {
+      "id": "lead",
+      "voice": "lead",
+      "gain": 0.77,
+      "pan": 0.0,
+      "tone": 0.54,
+      "space": 0.62,
+      "mute": false,
+      "notes": [
+        {
+          "beat": 0.0,
+          "len": 0.5,
+          "key": 72,
+          "vel": 84
+        },
+        {
+          "beat": 0.5,
+          "len": 0.5,
+          "key": 74,
+          "vel": 76
+        },
+        {
+          "beat": 1.0,
+          "len": 1.0,
+          "key": 76,
+          "vel": 88
+        },
+        {
+          "beat": 2.5,
+          "len": 1.0,
+          "key": 74,
+          "vel": 80
+        },
+        {
+          "beat": 8.0,
+          "len": 0.5,
+          "key": 68,
+          "vel": 78
+        },
+        {
+          "beat": 8.5,
+          "len": 0.5,
+          "key": 70,
+          "vel": 70
+        },
+        {
+          "beat": 9.0,
+          "len": 1.0,
+          "key": 72,
+          "vel": 82
+        },
+        {
+          "beat": 10.5,
+          "len": 1.0,
+          "key": 70,
+          "vel": 74
+        }
+      ],
+      "automation": []
+    },
+    {
+      "id": "bass",
+      "voice": "bass",
+      "gain": 0.59,
+      "pan": 0.0,
+      "tone": 0.27,
+      "space": 0.0,
+      "mute": false,
+      "notes": [
+        {
+          "beat": 0.0,
+          "len": 1.5,
+          "key": 45,
+          "vel": 96
+        },
+        {
+          "beat": 2.0,
+          "len": 1.5,
+          "key": 45,
+          "vel": 96
+        },
+        {
+          "beat": 4.0,
+          "len": 1.5,
+          "key": 45,
+          "vel": 96
+        },
+        {
+          "beat": 6.0,
+          "len": 1.5,
+          "key": 45,
+          "vel": 96
+        },
+        {
+          "beat": 8.0,
+          "len": 1.5,
+          "key": 41,
+          "vel": 96
+        },
+        {
+          "beat": 10.0,
+          "len": 1.5,
+          "key": 41,
+          "vel": 96
+        },
+        {
+          "beat": 12.0,
+          "len": 1.5,
+          "key": 41,
+          "vel": 96
+        },
+        {
+          "beat": 14.0,
+          "len": 1.5,
+          "key": 41,
+          "vel": 96
+        }
+      ],
+      "automation": []
+    }
+  ],
+  "memory": {
+    "sections": [
+      {
+        "id": "first",
+        "start": 0.0,
+        "end": 8.0
+      },
+      {
+        "id": "second",
+        "start": 8.0,
+        "end": 16.0
+      }
+    ],
+    "motifs": [
+      {
+        "id": "cell",
+        "beats": 4.0,
+        "notes": [
+          {
+            "beat": 0.0,
+            "len": 0.5,
+            "key": 72,
+            "vel": 84
+          },
+          {
+            "beat": 0.5,
+            "len": 0.5,
+            "key": 74,
+            "vel": 76
+          },
+          {
+            "beat": 1.0,
+            "len": 1.0,
+            "key": 76,
+            "vel": 88
+          },
+          {
+            "beat": 2.5,
+            "len": 1.0,
+            "key": 74,
+            "vel": 80
+          }
+        ]
+      }
+    ],
+    "locks": [
+      {
+        "id": "keep_bass",
+        "kind": "layer",
+        "layer": "bass"
+      },
+      {
+        "id": "keep_phrase",
+        "kind": "notes",
+        "layer": "lead",
+        "start": 0.0,
+        "end": 4.0
+      },
+      {
+        "id": "keep_chords",
+        "kind": "harmony",
+        "layer": "pad"
+      },
+      {
+        "id": "keep_ending",
+        "kind": "time",
+        "start": 14.0,
+        "end": 16.0
+      }
+    ],
+    "preferences": {
+      "prefer": [
+        "clear"
+      ],
+      "avoid": [
+        "muddy"
+      ]
+    }
+  }
+}

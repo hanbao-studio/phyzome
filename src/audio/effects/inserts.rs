@@ -1,0 +1,159 @@
+use super::{RATE, Stereo};
+use crate::control::{Cursor, Param::*};
+
+/// Trapezoidal state-variable peaking EQ. The two integrator states stay in
+/// the same coordinates across a frequency sweep (no biquad state resets).
+#[derive(Clone, Default)]
+pub(super) struct Bell {
+    state: [[f64; 2]; 2],
+}
+
+impl Bell {
+    pub(super) fn process(&mut self, input: Stereo, db: f32, hz: f32, q: f32) -> Stereo {
+        let a = 10f64.powf(f64::from(db) / 40.);
+        let g = (std::f64::consts::PI * f64::from(hz) / RATE as f64).tan();
+        let k = 1. / (f64::from(q) * a);
+        let scale = 1. / (1. + g * (g + k));
+        let boost = k * (a * a - 1.);
+        std::array::from_fn(|ch| {
+            let [band, low] = &mut self.state[ch];
+            let x = f64::from(input[ch]);
+            let v = scale * (*band + g * (x - *low));
+            *band = 2. * v - *band;
+            *low += 2. * g * v;
+            if band.abs() + low.abs() < 1e-20 {
+                *band = 0.;
+                *low = 0.;
+            }
+            // Track the input even at unity, ready for the next lift or cut.
+            if db == 0. {
+                input[ch]
+            } else {
+                (x + boost * v) as f32
+            }
+        })
+    }
+}
+
+#[derive(Clone, Default)]
+pub(super) struct Compressor {
+    envelope: f64,
+    pub(super) max_reduction_db: f32,
+}
+
+impl Compressor {
+    pub(super) fn process(&mut self, input: Stereo, controls: &Cursor) -> Stereo {
+        // One linear peak follower, ahead of the hard-knee dB curve. It keeps
+        // tracking during a dry passage so a wet ride doesn't restart attack.
+        let level = f64::from(input[0].abs().max(input[1].abs()));
+        let ms = if level > self.envelope {
+            controls.get(CompAttackMs).unwrap_or(25.)
+        } else {
+            controls.get(CompReleaseMs).unwrap_or(180.)
+        };
+        let rate = -(-1000. / (RATE as f64 * f64::from(ms))).exp_m1();
+        self.envelope += rate * (level - self.envelope);
+        if self.envelope < 1e-20 {
+            self.envelope = 0.;
+        }
+        let mix = controls.get(CompMix).unwrap();
+        if mix == 0. {
+            return input;
+        }
+        let ratio = controls.get(Ratio).unwrap_or(2.);
+        let threshold = controls.get(ThresholdDb).unwrap_or(-18.);
+        let makeup = controls.get(MakeupDb).unwrap_or(0.);
+        let db = (20. * self.envelope.max(1e-20).log10()) as f32;
+        let reduction = (db - threshold).max(0.) * (1. - ratio.recip());
+        self.max_reduction_db = self.max_reduction_db.max(reduction);
+        if makeup == reduction {
+            return input;
+        }
+        let gain = (1. - mix) + mix * 10f32.powf((makeup - reduction) / 20.);
+        input.map(|x| x * gain)
+    }
+}
+
+pub(super) fn color(input: Stereo, mix: f32) -> Stereo {
+    if mix == 0. {
+        return input;
+    }
+    // Unity slope at the origin. No automatic compensation for shaved peaks.
+    input.map(|x| (1. - mix) * x + mix * (3.5 * x).tanh() / 3.5)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn bell_hits_its_center_and_survives_fast_full_range_sweeps() {
+        for db in [-12., 0., 12.] {
+            let mut eq = Bell::default();
+            let mut peak = 0f32;
+            for i in 0..4800 {
+                let x = (std::f32::consts::TAU * (i % 32) as f32 / 32.).sin();
+                let out = eq.process([x, 0.], db, 1500., 0.8);
+                assert_eq!(out[1], 0.);
+                if i > 2400 {
+                    peak = peak.max(out[0].abs());
+                }
+            }
+            assert!((20. * peak.log10() - db).abs() < 0.001);
+        }
+        let mut eq = Bell::default();
+        for i in 0..RATE {
+            let t = (i % 384) as f32 / 192.;
+            let t = (1. - t).abs();
+            let input = [(i as f32 * 0.03).sin(), -0.2];
+            let out = eq.process(input, 24. * t - 12., 40. + 15960. * t, 6. - 5.75 * t);
+            assert!(out.iter().all(|x| x.abs() < 16.));
+            assert_eq!(eq.process(input, 0., 40., 6.), input);
+            assert_eq!(color(input, 0.), input);
+        }
+        assert!(color([1.; 2], 1.)[0] < 0.3);
+        assert_eq!(color([0.; 2], 1.), [0.; 2]);
+    }
+
+    #[test]
+    fn compressor_links_channels_and_makeup_is_wet_only() {
+        let run = |mix: f32, ratio: f32, makeup: f32, input: Stereo| {
+            let mut layer = crate::testing::ensemble().layers.remove(0);
+            layer.lanes = serde_json::from_value(json!([
+                {"param":"comp_mix","points":[{"beat":0,"value":mix}]},
+                {"param":"threshold_db","points":[{"beat":0,"value":-20}]},
+                {"param":"ratio","points":[{"beat":0,"value":ratio}]},
+                {"param":"makeup_db","points":[{"beat":0,"value":makeup}]},
+                {"param":"comp_attack_ms","points":[{"beat":0,"value":1}]},
+                {"param":"comp_release_ms","points":[{"beat":0,"value":10}]}
+            ]))
+            .unwrap();
+            let mut controls = Cursor::new(&layer, 24000.);
+            let mut comp = Compressor::default();
+            let mut out = [0.; 2];
+            for _ in 0..960 {
+                controls.advance();
+                out = comp.process(input, &controls);
+            }
+            let peak = comp.max_reduction_db;
+            let mut recovery = [0.; 2];
+            for _ in 0..480 {
+                controls.advance();
+                recovery = comp.process([0.01; 2], &controls);
+            }
+            (out, peak, recovery[0])
+        };
+        let input = [0.025, -1.];
+        let (wet, peak, recovering) = run(1., 2., 0., input);
+        assert!((peak - 10.).abs() < 0.001);
+        assert!((wet[1] + 0.1f32.sqrt()).abs() < 0.0001);
+        assert_eq!(wet[0], -0.025 * wet[1]);
+        assert!((0.005..0.0053).contains(&recovering));
+        assert_eq!(run(0., 10., 12., input).0, input);
+        assert_eq!(run(1., 1., 0., input).0, input);
+        assert_eq!(run(1., 10., 0., [0.05; 2]).0, [0.05; 2]);
+        let parallel = run(0.5, 1., 6., input).0;
+        assert!((parallel[1] + 0.5 + 0.5 * 10f32.powf(0.3)).abs() < 1e-6);
+    }
+}

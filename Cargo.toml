@@ -1,0 +1,18 @@
+[package]
+name = "phyzome"
+version = "0.5.1"
+edition = "2024"
+rust-version = "1.89"
+license = "MIT OR Apache-2.0"
+publish = false
+
+[dependencies]
+blake3 = "1.8"
+midly = { version = "0.5.3", default-features = false, features = ["std", "strict"] }
+rustix = { version = "1", features = ["event", "fs", "process"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = { version = "1", features = ["float_roundtrip"] }
+tempfile = "3"
+
+[build-dependencies]
+blake3 = "1.8"

@@ -1,0 +1,306 @@
+use super::{Line, RATE, Stereo, filter};
+use crate::control::{Cursor, Param::*};
+use std::f32::consts::{PI, TAU};
+
+#[derive(Clone)]
+pub(super) struct Sends {
+    delay: Option<Delay>,
+    room: Option<Room>,
+    chorus: Option<Buffer>,
+}
+
+impl Sends {
+    pub(super) fn new(controls: &Cursor) -> Self {
+        Self {
+            delay: controls.active(DelaySend).then(Delay::new),
+            room: controls.active(RoomSend).then(Room::new),
+            chorus: controls.active(ChorusSend).then(|| Buffer::new(1024)),
+        }
+    }
+
+    // Parallel taps, not inserts: ride the write level, never the output
+    // of the line. Keep advancing even while a send is closed.
+    pub(super) fn add(&mut self, dry: Stereo, sum: &mut Stereo, c: &Cursor, frame: usize) {
+        let mut add = |wet: Stereo, gain: f32| {
+            sum[0] += gain * wet[0];
+            sum[1] += gain * wet[1];
+        };
+        if let Some(delay) = &mut self.delay {
+            let send = c.get(DelaySend).unwrap();
+            let wet = delay.process(
+                dry.map(|x| x * send),
+                c.get(DelayMs).unwrap_or(375.),
+                c.get(DelayFeedback).unwrap_or(0.32),
+                c.get(DelayHz).unwrap_or(6000.),
+            );
+            add(wet, 0.34);
+        }
+        if let Some(room) = &mut self.room {
+            let send = c.get(RoomSend).unwrap();
+            let wet = room.process(
+                dry.map(|x| x * send),
+                c.get(RoomDecay).unwrap_or(1.8),
+                c.get(RoomDamping).unwrap_or(0.5),
+            );
+            add(wet, 0.27);
+        }
+        if let Some(chorus) = &mut self.chorus {
+            let send = c.get(ChorusSend).unwrap();
+            let t = frame as f32 / RATE as f32;
+            let wet = [
+                chorus.read(1, 640. + 88. * (2.61 * t).sin()),
+                chorus.read(0, 797. + 110. * (2.07 * t).cos()),
+            ];
+            chorus.push(dry.map(|x| x * send));
+            add(wet, 0.35);
+        }
+    }
+}
+
+#[derive(Clone)]
+struct Buffer {
+    data: Vec<Stereo>,
+    head: usize,
+}
+
+impl Buffer {
+    fn new(length: usize) -> Self {
+        Self {
+            data: vec![[0.; 2]; length],
+            head: 0,
+        }
+    }
+
+    fn read(&self, ch: usize, delay: f32) -> f32 {
+        let len = self.data.len();
+        let index = self.head + len - delay as usize;
+        let x = self.data[index % len][ch];
+        let y = self.data[(index - 1) % len][ch];
+        x + (y - x) * delay.fract()
+    }
+
+    fn push(&mut self, input: Stereo) {
+        self.data[self.head] = input;
+        self.head = (self.head + 1) % self.data.len();
+    }
+}
+
+#[derive(Clone)]
+struct Delay {
+    line: Buffer,
+    low: Stereo,
+    tap: f32,
+    next: f32,
+    elapsed: usize,
+}
+
+impl Delay {
+    fn new() -> Self {
+        Self {
+            line: Buffer::new(3 * RATE / 2 + 2),
+            low: [0.; 2],
+            tap: 0.,
+            next: 0.,
+            elapsed: 0,
+        }
+    }
+
+    fn process(&mut self, input: Stereo, ms: f32, feedback: f32, hz: f32) -> Stereo {
+        // Crossfade fixed taps instead of racing a moving head across the
+        // buffer. A second request waits for this 20 ms ramp to finish.
+        const RAMP: usize = RATE / 50;
+        let target = ms * (RATE / 1000) as f32;
+        if self.tap == 0. {
+            self.tap = target;
+        }
+        if self.elapsed == 0 {
+            self.next = target;
+        }
+        let t = self.elapsed as f32 / RAMP as f32;
+        let blend = t * t * (3. - 2. * t);
+        // Exact one-pole -3 dB point. Interpolation, crossfade and low-pass
+        // are all convex: the cross-feedback path cannot gain above 0.85.
+        let u = 1. - (TAU * hz / RATE as f32).cos();
+        let alpha = (u * (u + 2.)).sqrt() - u;
+        for ch in 0..2 {
+            let mut x = self.line.read(ch, self.tap);
+            if self.next != self.tap {
+                x += (self.line.read(ch, self.next) - x) * blend;
+            }
+            filter(&mut self.low[ch], x, alpha);
+        }
+        if self.next != self.tap {
+            self.elapsed += 1;
+            if self.elapsed == RAMP {
+                self.tap = self.next;
+                self.elapsed = 0;
+            }
+        }
+        self.line.push([
+            input[0] + self.low[1] * feedback,
+            input[1] + self.low[0] * feedback,
+        ]);
+        self.low
+    }
+}
+
+#[derive(Clone)]
+struct Room {
+    lines: [Line; 8],
+    bass: Stereo,
+}
+
+impl Room {
+    fn new() -> Self {
+        Self {
+            lines: [1301, 1553, 1759, 1987, 2203, 2557, 2917, 3301].map(Line::new),
+            bass: [0.; 2],
+        }
+    }
+
+    fn process(&mut self, mut input: Stereo, decay: f32, damping: f32) -> Stereo {
+        for (x, bass) in input.iter_mut().zip(&mut self.bass) {
+            filter(bass, *x, 0.012);
+            *x -= *bass;
+        }
+        let taps: [f32; 8] = std::array::from_fn(|i| self.lines[i].tap());
+        let common = 0.25 * taps.iter().sum::<f32>();
+        // Orthogonal reflection; each line loses 60 dB per `decay` seconds
+        // at DC. The normalized all-pass lattice preserves energy even as
+        // damping moves. Averaging its output with the input gives a low-pass.
+        let loss = -3. * std::f32::consts::LN_10 / (decay * RATE as f32);
+        let hz = 18000. * (-4. * damping).exp2();
+        let g = (PI * hz / RATE as f32).tan();
+        let a = (1. - g) / (1. + g);
+        let b = (1. - a * a).sqrt();
+        for (i, line) in self.lines.iter_mut().enumerate() {
+            let gain = (loss * line.data.len() as f32).exp();
+            let feed = if i % 4 < 2 { 0.35 } else { -0.35 };
+            let x = feed * input[i % 2] + gain * (taps[i] - common);
+            let y = 0.5 * ((1. - a) * x + b * line.damper);
+            line.damper = b * x + a * line.damper;
+            if line.damper.abs() < 1e-20 {
+                line.damper = 0.;
+            }
+            line.store(y);
+        }
+        let [p, q, r, s, t, u, v, w] = taps;
+        [0.5 * (p + q - r + s), 0.5 * (t + u + v - w)]
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn closed_sends_keep_old_taps_and_reject_new_input_in_parallel() {
+        let render = |params: &[&str], second_hit: bool| {
+            let mut layer = crate::testing::ensemble().layers.remove(0);
+            layer.lanes = params
+                .iter()
+                .map(|name| {
+                    serde_json::from_value(json!({"param": name, "points":[
+                        {"beat":0, "value":1, "curve":"hold"},
+                        {"beat":0.005, "value":0}
+                    ]}))
+                    .unwrap()
+                })
+                .collect();
+            let mut c = Cursor::new(&layer, 24000.);
+            let mut sends = Sends::new(&c);
+            let mut wet = vec![[0.; 2]; RATE];
+            for (i, sum) in wet.iter_mut().enumerate() {
+                c.advance();
+                let dry = if i == 0 || (second_hit && i == 400) {
+                    [1., -0.3]
+                } else {
+                    [0.; 2]
+                };
+                sends.add(dry, sum, &c, i);
+            }
+            wet
+        };
+        let params = ["delay_send", "room_send", "chorus_send"];
+        let mut total = vec![[0f32; 2]; RATE];
+        for (name, first) in params.into_iter().zip([18000, 1301, 640]) {
+            let one = render(&[name], false);
+            let arrival = one.iter().position(|s| *s != [0.; 2]).unwrap();
+            assert!(arrival.abs_diff(first) < 5, "{name}: {arrival}");
+            assert!(one == render(&[name], true));
+            for (sum, x) in total.iter_mut().flatten().zip(one.iter().flatten()) {
+                *sum += x;
+            }
+        }
+        assert!(total == render(&params, true));
+    }
+
+    #[test]
+    fn delay_bandwidth_feedback_and_time_changes_are_bounded() {
+        let impulse = |hz| {
+            let mut delay = Delay::new();
+            (0..1200)
+                .map(|i| {
+                    let x = if i == 0 { 1. } else { 0. };
+                    delay.process([x, 0.], 10., 0.85, hz)
+                })
+                .collect::<Vec<_>>()
+        };
+        let bright = impulse(18000.);
+        assert!(bright[480][0] > 0.7 && bright[960][1] > 0.4);
+        assert!(impulse(200.)[480][0] < 0.03);
+
+        let mut delay = Delay::new();
+        let mut last = 0.;
+        for i in 0..RATE * 3 {
+            let x = (i as f32 * TAU * 80. / RATE as f32).sin();
+            let ms = if (i / 1471).is_multiple_of(2) {
+                10.
+            } else {
+                1500.
+            };
+            let wet = delay.process([x; 2], ms, 0., 18000.);
+            assert!((wet[0] - last).abs() < 0.02);
+            last = wet[0];
+        }
+        for i in 0..RATE * 4 {
+            let x = if i < RATE * 2 { 1. } else { 0. };
+            let t = (i % 809) as f32 / 809.;
+            let ms = if i < RATE * 2 { 10. + 1490. * t } else { 10. };
+            let wet = delay.process([x; 2], ms, 0.85, 200. + 17800. * t);
+            assert!(wet.iter().all(|x| x.abs() < 6.67));
+            if i == RATE * 4 - 1 {
+                assert!(wet[0].abs() < 1e-8);
+            }
+        }
+    }
+
+    #[test]
+    fn room_damps_treble_and_longest_decay_eventually_settles() {
+        let energy = |decay, damping, seconds| {
+            let mut room = Room::new();
+            let mut blocks = vec![0f32; seconds];
+            for i in 0..seconds * RATE {
+                let x = if i == 0 { 1. } else { 0. };
+                let wet = room.process([x; 2], decay, damping);
+                for sample in wet {
+                    assert!(sample.abs() < 0.4);
+                    blocks[i / RATE] += sample * sample;
+                }
+            }
+            blocks
+        };
+        let long = energy(8., 0., 10);
+        assert!(long[4] > 1e-7 && long[9] < long[4] * 0.001);
+        assert!(energy(0.2, 0., 2)[1] < 1e-12);
+        assert!(energy(8., 1., 1)[0] < long[0] * 0.25);
+        let mut room = Room::new();
+        for i in 0..RATE {
+            let t = (i % 384) as f32 / 192.;
+            let t = (1. - t).abs();
+            let out = room.process([t - 0.5, 0.5 - t], 0.2 + 7.8 * t, t);
+            assert!(out.iter().all(|x| x.abs() < 4.));
+        }
+    }
+}
